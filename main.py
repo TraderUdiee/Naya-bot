@@ -1,8 +1,11 @@
 import os
 import re
+import json
 import asyncio
 import threading
 import requests
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 from flask import Flask
 from supabase import create_client
 from telegram import (
@@ -25,6 +28,8 @@ MAIN_MODEL = 'deepseek/deepseek-v4.1-flash-1017'
 BACKUP_MODEL = 'google/gemini-2.5-flash-lite'
 API_URL = 'https://openrouter.ai/api/v1/chat/completions'
 HISTORY_LIMIT = 10
+LAGOS = ZoneInfo('Africa/Lagos')
+SIGNOFF = 'Leader, Evolve Trading Community'
 
 supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
 
@@ -85,11 +90,11 @@ def clean(text):
     return re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]', '', text)
 
 # ---------- AI with automatic backup ----------
-def ask_model(model, messages):
+def ask_model(model, messages, max_tokens=700):
     res = requests.post(
         API_URL,
         headers={'Authorization': f'Bearer {OPENROUTER_KEY}'},
-        json={'model': model, 'messages': messages, 'max_tokens': 700},
+        json={'model': model, 'messages': messages, 'max_tokens': max_tokens},
         timeout=60,
     )
     if res.status_code != 200:
@@ -99,12 +104,12 @@ def ask_model(model, messages):
         raise RuntimeError(f'{model} returned nothing')
     return text
 
-def ask(messages):
+def ask(messages, max_tokens=700):
     try:
-        return ask_model(MAIN_MODEL, messages)
+        return ask_model(MAIN_MODEL, messages, max_tokens)
     except Exception as err:
         print('Main model failed, using backup:', err)
-        return ask_model(BACKUP_MODEL, messages)
+        return ask_model(BACKUP_MODEL, messages, max_tokens)
 
 # ---------- Memory in Supabase ----------
 def load_history():
@@ -147,6 +152,109 @@ def make_post(mode, history):
         system += ' Facts about the class: ' + ' | '.join(notes)
     return ask([{'role': 'system', 'content': system}] + history)
 
+# ---------- Class schedule ----------
+def extract_class(post_text):
+    now = datetime.now(LAGOS)
+    system = (
+        'You extract a class schedule from an announcement. '
+        f'Right now it is {now.strftime("%A %Y-%m-%d %H:%M")} in Lagos, Nigeria (Africa/Lagos). '
+        'Reply with ONLY a JSON object with keys: title (short text), '
+        'starts_at (local Lagos time as YYYY-MM-DDTHH:MM, 24 hour clock), venue (text or null). '
+        'Resolve words like "this Saturday" or "tomorrow" to the NEXT matching date counted from now. '
+        'If the announcement has no clear day and time, reply with exactly: NONE'
+    )
+    raw = ask([
+        {'role': 'system', 'content': system},
+        {'role': 'user', 'content': post_text},
+    ], max_tokens=200)
+    if 'NONE' in raw and '{' not in raw:
+        return None
+    match = re.search(r'\{.*\}', raw, re.S)
+    if not match:
+        return None
+    data = json.loads(match.group(0))
+    local = datetime.strptime(data['starts_at'], '%Y-%m-%dT%H:%M').replace(tzinfo=LAGOS)
+    return {
+        'title': clean(str(data.get('title') or 'Class'))[:120],
+        'starts_at': local,
+        'venue': clean(str(data['venue'])) if data.get('venue') else None,
+    }
+
+def save_class(info):
+    supabase.table('naya_classes').insert({
+        'title': info['title'],
+        'starts_at': info['starts_at'].astimezone(timezone.utc).isoformat(),
+        'venue': info['venue'],
+    }).execute()
+
+def upcoming_classes():
+    now = datetime.now(timezone.utc).isoformat()
+    res = (
+        supabase.table('naya_classes')
+        .select('*')
+        .eq('cancelled', False)
+        .gte('starts_at', (datetime.now(timezone.utc) - timedelta(hours=3)).isoformat())
+        .order('starts_at')
+        .execute()
+    )
+    return res.data
+
+def cancel_class(class_id):
+    supabase.table('naya_classes').update({'cancelled': True}).eq('id', class_id).execute()
+
+def mark(class_id, field):
+    supabase.table('naya_classes').update({field: True}).eq('id', class_id).execute()
+
+def parse_ts(value):
+    return datetime.fromisoformat(value.replace('Z', '+00:00')).astimezone(timezone.utc)
+
+def fmt_local(dt):
+    return dt.astimezone(LAGOS).strftime('%A %d %B, %I:%M %p').replace(' 0', ' ')
+
+def reminder_text(kind, row):
+    start = parse_ts(row['starts_at'])
+    lines = []
+    if kind == 'day':
+        lines.append('⏰ CLASS TOMORROW')
+    elif kind == 'hour':
+        lines.append('⏰ CLASS STARTS IN 1 HOUR')
+    else:
+        lines.append('🔴 CLASS IS LIVE')
+    lines.append('')
+    lines.append(f'📚 {row["title"]}')
+    lines.append(f'📅 {fmt_local(start)}')
+    if row.get('venue'):
+        lines.append(f'📍 {row["venue"]}')
+    if kind == 'live':
+        lines.append('')
+        lines.append('Join the voice chat in the group now.')
+    lines.append('')
+    lines.append(SIGNOFF)
+    return '\n'.join(lines)
+
+async def reminder_loop(app):
+    while True:
+        try:
+            rows = await asyncio.to_thread(upcoming_classes)
+            now = datetime.now(timezone.utc)
+            for row in rows:
+                start = parse_ts(row['starts_at'])
+                if not row['live_sent'] and start <= now <= start + timedelta(minutes=30):
+                    await app.bot.send_message(chat_id=GROUP_ID, text=reminder_text('live', row))
+                    await asyncio.to_thread(mark, row['id'], 'live_sent')
+                    continue
+                if not row['remind_hour'] and start - timedelta(hours=1) <= now < start:
+                    await app.bot.send_message(chat_id=GROUP_ID, text=reminder_text('hour', row))
+                    await asyncio.to_thread(mark, row['id'], 'remind_hour')
+                    continue
+                if (not row['remind_day'] and start - timedelta(hours=24) <= now
+                        < start - timedelta(hours=1)):
+                    await app.bot.send_message(chat_id=GROUP_ID, text=reminder_text('day', row))
+                    await asyncio.to_thread(mark, row['id'], 'remind_day')
+        except Exception as err:
+            print('Reminder loop error:', err)
+        await asyncio.sleep(60)
+
 # ---------- Telegram helpers ----------
 def is_owner(update):
     return update.effective_user and update.effective_user.id == OWNER_ID
@@ -154,11 +262,15 @@ def is_owner(update):
 def in_private(update):
     return update.effective_chat and update.effective_chat.type == 'private'
 
-def draft_buttons():
-    return InlineKeyboardMarkup([[
+def draft_buttons(mode):
+    row = [
         InlineKeyboardButton('Post to group', callback_data='post'),
         InlineKeyboardButton('Cancel', callback_data='cancel'),
-    ]])
+    ]
+    rows = [row]
+    if mode == 'announce':
+        rows.append([InlineKeyboardButton('Post and set reminders', callback_data='postremind')])
+    return InlineKeyboardMarkup(rows)
 
 # ---------- Commands ----------
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -168,7 +280,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         'Hello Leader, Naya here. We can chat normally. '
         'Use /announce for an announcement, /assignment for an assignment, '
-        'and /group to lock or open the group.'
+        '/classes to see scheduled classes, and /group to lock or open the group.'
     )
 
 async def announce(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -207,6 +319,28 @@ async def exit_mode(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.clear()
     await update.message.reply_text('Back to normal chat, Leader.')
 
+async def classes_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_owner(update) or not in_private(update):
+        return
+    try:
+        rows = await asyncio.to_thread(upcoming_classes)
+    except Exception as err:
+        print('Classes error:', err)
+        await update.message.reply_text('I could not read the schedule just now.')
+        return
+    if not rows:
+        await update.message.reply_text('No classes scheduled, Leader.')
+        return
+    for row in rows:
+        start = parse_ts(row['starts_at'])
+        text = f'📚 {row["title"]}\n📅 {fmt_local(start)}'
+        if row.get('venue'):
+            text += f'\n📍 {row["venue"]}'
+        button = InlineKeyboardMarkup([[
+            InlineKeyboardButton('Cancel this class', callback_data=f'cancelclass:{row["id"]}')
+        ]])
+        await update.message.reply_text(text, reply_markup=button)
+
 # ---------- Text messages ----------
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_owner(update) or not in_private(update):
@@ -231,7 +365,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data['draft'] = post
         await update.message.reply_text(
             post + '\n\n(Tell me what to change, or tap a button. /exit leaves this mode.)',
-            reply_markup=draft_buttons(),
+            reply_markup=draft_buttons(mode),
         )
         return
 
@@ -289,6 +423,40 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.message.reply_text('Group locked.' if data == 'lock' else 'Group is open.')
         return
 
+    if data.startswith('cancelclass:'):
+        class_id = int(data.split(':')[1])
+        try:
+            await asyncio.to_thread(cancel_class, class_id)
+        except Exception as err:
+            print('Cancel class error:', err)
+            await query.message.reply_text('I could not cancel that class just now.')
+            return
+        await query.edit_message_reply_markup(reply_markup=None)
+        await query.message.reply_text('Class cancelled. No more reminders for it. Use /announce if you want to tell the group.')
+        return
+
+    if data == 'saveclass':
+        info = context.user_data.get('pending_class')
+        if not info:
+            await query.message.reply_text('I lost that class detail. Please run /announce again.')
+            return
+        try:
+            await asyncio.to_thread(save_class, info)
+        except Exception as err:
+            print('Save class error:', err)
+            await query.message.reply_text('I could not save the class just now.')
+            return
+        context.user_data.clear()
+        await query.edit_message_reply_markup(reply_markup=None)
+        await query.message.reply_text('Saved. I will remind the group a day before, an hour before, and when class is live.')
+        return
+
+    if data == 'skipclass':
+        context.user_data.clear()
+        await query.edit_message_reply_markup(reply_markup=None)
+        await query.message.reply_text('Okay, no reminders for that one.')
+        return
+
     draft = context.user_data.get('draft')
     if data == 'cancel' or not draft:
         context.user_data.clear()
@@ -296,24 +464,52 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.message.reply_text('Cancelled. Back to normal chat.')
         return
 
-    if data == 'post':
+    if data in ('post', 'postremind'):
         try:
             await context.bot.send_message(chat_id=GROUP_ID, text=draft)
         except Exception as err:
             print('Post error:', err)
             await query.message.reply_text('I could not post to the group. Check that I am an admin there.')
             return
-        context.user_data.clear()
         await query.edit_message_reply_markup(reply_markup=None)
-        await query.message.reply_text('Posted to the group. Back to normal chat.')
+        if data == 'post':
+            context.user_data.clear()
+            await query.message.reply_text('Posted to the group. Back to normal chat.')
+            return
+        try:
+            info = await asyncio.to_thread(extract_class, draft)
+        except Exception as err:
+            print('Extract error:', err)
+            info = None
+        context.user_data.clear()
+        if not info:
+            await query.message.reply_text('Posted. I could not find a clear day and time in it, so no reminders were set. Say the time plainly and try again if you want reminders.')
+            return
+        if info['starts_at'] <= datetime.now(LAGOS):
+            await query.message.reply_text('Posted. That time is already in the past, so I set no reminders.')
+            return
+        context.user_data['pending_class'] = info
+        buttons = InlineKeyboardMarkup([[
+            InlineKeyboardButton('Yes, save it', callback_data='saveclass'),
+            InlineKeyboardButton('No', callback_data='skipclass'),
+        ]])
+        summary = f'📚 {info["title"]}\n📅 {fmt_local(info["starts_at"])} (Lagos time)'
+        if info['venue']:
+            summary += f'\n📍 {info["venue"]}'
+        await query.message.reply_text(
+            'Posted. Should I remind the group about this class?\n\n' + summary,
+            reply_markup=buttons,
+        )
 
 async def after_start(app):
     await app.bot.set_my_commands([
         BotCommand('announce', 'Draft and post an announcement'),
         BotCommand('assignment', 'Draft and post an assignment'),
+        BotCommand('classes', 'See or cancel scheduled classes'),
         BotCommand('group', 'Lock or open the group'),
         BotCommand('exit', 'Leave announcement mode'),
     ])
+    app.create_task(reminder_loop(app))
 
 def main():
     threading.Thread(target=run_web, daemon=True).start()
@@ -323,6 +519,7 @@ def main():
     app.add_handler(CommandHandler('assignment', assignment))
     app.add_handler(CommandHandler('group', group_cmd))
     app.add_handler(CommandHandler('exit', exit_mode))
+    app.add_handler(CommandHandler('classes', classes_cmd))
     app.add_handler(CallbackQueryHandler(handle_button))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
     app.run_polling()
