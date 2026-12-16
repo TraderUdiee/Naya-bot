@@ -2,3 +2,4 @@ python-telegram-bot==21.6
 flask
 requests
 supabase>=2.20.0
+tzdata
