@@ -153,22 +153,24 @@ def make_post(mode, history):
     return ask([{'role': 'system', 'content': system}] + history)
 
 # ---------- Class schedule ----------
-def extract_class(post_text):
+def extract_class(post_text, leader_words=''):
     now = datetime.now(LAGOS)
     system = (
-        'You extract a class schedule from an announcement. '
+        'You read a class announcement and the Leader\'s own words, and find when the class starts. '
         f'Right now it is {now.strftime("%A %Y-%m-%d %H:%M")} in Lagos, Nigeria (Africa/Lagos). '
-        'Reply with ONLY a JSON object with keys: title (short text), '
-        'starts_at (local Lagos time as YYYY-MM-DDTHH:MM, 24 hour clock), venue (text or null). '
-        'Resolve words like "this Saturday" or "tomorrow" to the NEXT matching date counted from now. '
-        'If the announcement has no clear day and time, reply with exactly: NONE'
+        'Reply with ONLY a JSON object and nothing else, with keys: '
+        '"title" (short text), "starts_at" (Lagos local time as YYYY-MM-DDTHH:MM on a 24 hour clock), '
+        '"venue" (text or null). '
+        'Resolve day names like Thursday or words like tomorrow to the NEXT matching date counted from now. '
+        '10pm means 22:00. '
+        'Only if there is truly no day or no time anywhere, reply with exactly: NONE'
     )
+    user = f'Announcement:\n{post_text}\n\nLeader\'s own words:\n{leader_words}'
     raw = ask([
         {'role': 'system', 'content': system},
-        {'role': 'user', 'content': post_text},
-    ], max_tokens=200)
-    if 'NONE' in raw and '{' not in raw:
-        return None
+        {'role': 'user', 'content': user},
+    ], max_tokens=300)
+    print('Extract raw reply:', raw[:300])
     match = re.search(r'\{.*\}', raw, re.S)
     if not match:
         return None
@@ -188,7 +190,6 @@ def save_class(info):
     }).execute()
 
 def upcoming_classes():
-    now = datetime.now(timezone.utc).isoformat()
     res = (
         supabase.table('naya_classes')
         .select('*')
@@ -476,14 +477,16 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             context.user_data.clear()
             await query.message.reply_text('Posted to the group. Back to normal chat.')
             return
+        thread = context.user_data.get('thread') or []
+        leader_words = '\n'.join(m['content'] for m in thread if m['role'] == 'user')
         try:
-            info = await asyncio.to_thread(extract_class, draft)
+            info = await asyncio.to_thread(extract_class, draft, leader_words)
         except Exception as err:
             print('Extract error:', err)
             info = None
         context.user_data.clear()
         if not info:
-            await query.message.reply_text('Posted. I could not find a clear day and time in it, so no reminders were set. Say the time plainly and try again if you want reminders.')
+            await query.message.reply_text('Posted. I could not find a clear day and time in it, so no reminders were set.')
             return
         if info['starts_at'] <= datetime.now(LAGOS):
             await query.message.reply_text('Posted. That time is already in the past, so I set no reminders.')
