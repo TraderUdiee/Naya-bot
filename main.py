@@ -1,10 +1,14 @@
 import os
-import json
+import re
 import asyncio
 import threading
 import requests
 from flask import Flask
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from supabase import create_client
+from telegram import (
+    Update, InlineKeyboardButton, InlineKeyboardMarkup, ChatPermissions,
+    BotCommand,
+)
 from telegram.ext import (
     Application, CommandHandler, MessageHandler,
     CallbackQueryHandler, ContextTypes, filters,
@@ -14,17 +18,54 @@ TOKEN = os.environ['TELEGRAM_TOKEN']
 OWNER_ID = int(os.environ['OWNER_ID'])
 GROUP_ID = int(os.environ['GROUP_ID'])
 OPENROUTER_KEY = os.environ['OPENROUTER_KEY']
+SUPABASE_URL = os.environ['SUPABASE_URL']
+SUPABASE_KEY = os.environ['SUPABASE_KEY']
 
 MAIN_MODEL = 'deepseek/deepseek-v4.1-flash-1017'
 BACKUP_MODEL = 'google/gemini-2.5-flash-lite'
 API_URL = 'https://openrouter.ai/api/v1/chat/completions'
+HISTORY_LIMIT = 10
 
-SYSTEM = (
-    'You are Naya, the personal assistant of Udiee, who runs the Evolve Trading Community, '
-    'a forex trading class. When Udiee gives you an idea for an announcement, write a clear, '
-    'warm, short announcement for the class group. Use plain text only, no markdown, no hashtags. '
-    'Do not invent dates, times, links or prices. If a detail is missing, leave it out. '
-    'Reply with the announcement text only.'
+supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
+
+CHAT_SYSTEM = (
+    'You are Naya, the personal assistant and class captain of the Evolve Trading Community, '
+    'a forex trading class run by the user. Always call the user "Leader". '
+    'In normal chat be warm, brief and natural, like a sharp assistant. '
+    'Never claim you posted anything to the group during normal chat. '
+    'Posting only happens when the Leader uses the /announce or /assignment commands '
+    'and taps the Post button. If the Leader asks you to remember something, '
+    'tell them to start the message with the word "remember".'
+)
+
+ANNOUNCE_SYSTEM = (
+    'You write announcements for the Evolve Trading Community group, which is a forex trading class. '
+    'The Leader gives you the content. Write the announcement for the class group. '
+    'Plain text only, no markdown symbols like asterisks or hashtags. '
+    'Never invent dates, times, links, venues or prices. Leave out any detail you were not given. '
+    'DEFAULT FORMAT, used unless the Leader asks for plain text or another style: '
+    'start with an emoji and a short heading in capitals, then short lines each starting with a fitting emoji, '
+    'for example a calendar for the day, a clock for the time, a pin for the venue, a note for extra details. '
+    'Only include lines you have details for. Keep it short and well spaced. '
+    'End every announcement with this exact sign-off on its own line: Leader, Evolve Trading Community. '
+    'If the Leader asks you to change the draft, apply exactly that change to the previous draft '
+    'and reply with the full updated announcement only. '
+    'Reply with the announcement text only, no commentary.'
+)
+
+ASSIGNMENT_SYSTEM = (
+    'You write assignment posts for the Evolve Trading Community group, which is a forex trading class. '
+    'The Leader gives you the assignment details. Plain text only, no markdown symbols. '
+    'Never invent a task, deadline or link. Leave out anything not given. '
+    'DEFAULT FORMAT, unless the Leader asks for another style: '
+    'start with an emoji and the heading ASSIGNMENT in capitals, then lines each starting with a fitting emoji: '
+    'the task, the deadline, and how to submit. Submissions are made on Google Classroom, '
+    'so mention that in the how to submit line unless told otherwise. '
+    'Keep the task wording clear and easy to follow. '
+    'End with this exact sign-off on its own line: Leader, Evolve Trading Community. '
+    'If the Leader asks you to change the draft, apply exactly that change to the previous draft '
+    'and reply with the full updated post only. '
+    'Reply with the post text only, no commentary.'
 )
 
 # ---------- Tiny web server so UptimeRobot can keep Render awake ----------
@@ -38,19 +79,17 @@ def run_web():
     port = int(os.environ.get('PORT', '10000'))
     web.run(host='0.0.0.0', port=port)
 
+# ---------- Text cleaning ----------
+def clean(text):
+    text = text.encode('utf-8', 'ignore').decode('utf-8', 'ignore')
+    return re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]', '', text)
+
 # ---------- AI with automatic backup ----------
-def ask_model(model, prompt):
+def ask_model(model, messages):
     res = requests.post(
         API_URL,
         headers={'Authorization': f'Bearer {OPENROUTER_KEY}'},
-        json={
-            'model': model,
-            'messages': [
-                {'role': 'system', 'content': SYSTEM},
-                {'role': 'user', 'content': prompt},
-            ],
-            'max_tokens': 600,
-        },
+        json={'model': model, 'messages': messages, 'max_tokens': 700},
         timeout=60,
     )
     if res.status_code != 200:
@@ -60,74 +99,230 @@ def ask_model(model, prompt):
         raise RuntimeError(f'{model} returned nothing')
     return text
 
-def draft(prompt):
+def ask(messages):
     try:
-        return ask_model(MAIN_MODEL, prompt)
+        return ask_model(MAIN_MODEL, messages)
     except Exception as err:
         print('Main model failed, using backup:', err)
-        return ask_model(BACKUP_MODEL, prompt)
+        return ask_model(BACKUP_MODEL, messages)
 
-# ---------- Telegram ----------
+# ---------- Memory in Supabase ----------
+def load_history():
+    res = (
+        supabase.table('naya_messages')
+        .select('role,content')
+        .order('id', desc=True)
+        .limit(HISTORY_LIMIT)
+        .execute()
+    )
+    rows = list(reversed(res.data))
+    return [{'role': r['role'], 'content': r['content']} for r in rows]
+
+def save_message(role, content):
+    supabase.table('naya_messages').insert({'role': role, 'content': clean(content)}).execute()
+
+def load_notes():
+    res = supabase.table('naya_notes').select('note').order('id').execute()
+    return [r['note'] for r in res.data]
+
+def save_note(note):
+    supabase.table('naya_notes').insert({'note': clean(note)}).execute()
+
+def chat_reply(user_text):
+    notes = load_notes()
+    system = CHAT_SYSTEM
+    if notes:
+        system += ' Facts the Leader asked you to remember: ' + ' | '.join(notes)
+    history = load_history()
+    messages = [{'role': 'system', 'content': system}] + history + [{'role': 'user', 'content': user_text}]
+    reply = ask(messages)
+    save_message('user', user_text)
+    save_message('assistant', reply)
+    return reply
+
+def make_post(mode, history):
+    system = ANNOUNCE_SYSTEM if mode == 'announce' else ASSIGNMENT_SYSTEM
+    notes = load_notes()
+    if notes:
+        system += ' Facts about the class: ' + ' | '.join(notes)
+    return ask([{'role': 'system', 'content': system}] + history)
+
+# ---------- Telegram helpers ----------
 def is_owner(update):
     return update.effective_user and update.effective_user.id == OWNER_ID
 
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_owner(update):
-        return
-    await update.message.reply_text(
-        'Hi Udiee, I am Naya. Tell me what you want to announce to the class, '
-        'and I will draft it. You approve it, and I post it to the group.'
-    )
+def in_private(update):
+    return update.effective_chat and update.effective_chat.type == 'private'
 
-async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_owner(update):
-        return
-    prompt = (update.message.text or '').strip()
-    if not prompt:
-        return
-    await update.message.reply_text('Drafting...')
-    try:
-        text = await asyncio.to_thread(draft, prompt)
-    except Exception as err:
-        print('Draft error:', err)
-        await update.message.reply_text('Both models failed just now. Please try again in a minute.')
-        return
-    context.user_data['draft'] = text
-    buttons = InlineKeyboardMarkup([[
+def draft_buttons():
+    return InlineKeyboardMarkup([[
         InlineKeyboardButton('Post to group', callback_data='post'),
         InlineKeyboardButton('Cancel', callback_data='cancel'),
     ]])
+
+# ---------- Commands ----------
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_owner(update) or not in_private(update):
+        return
+    context.user_data.clear()
     await update.message.reply_text(
-        text + '\n\n(To change it, just tell me what to change and I will redraft.)',
-        reply_markup=buttons,
+        'Hello Leader, Naya here. We can chat normally. '
+        'Use /announce for an announcement, /assignment for an assignment, '
+        'and /group to lock or open the group.'
     )
 
+async def announce(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_owner(update) or not in_private(update):
+        return
+    context.user_data.clear()
+    context.user_data['mode'] = 'announce'
+    context.user_data['thread'] = []
+    await update.message.reply_text(
+        'Announcement mode. What do you want to announce, Leader? '
+        'You can tell me to change the draft as many times as you like.'
+    )
+
+async def assignment(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_owner(update) or not in_private(update):
+        return
+    context.user_data.clear()
+    context.user_data['mode'] = 'assignment'
+    context.user_data['thread'] = []
+    await update.message.reply_text(
+        'Assignment mode. Tell me the task, the deadline and how they should submit.'
+    )
+
+async def group_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_owner(update) or not in_private(update):
+        return
+    buttons = InlineKeyboardMarkup([[
+        InlineKeyboardButton('Lock group', callback_data='lock'),
+        InlineKeyboardButton('Open group', callback_data='open'),
+    ]])
+    await update.message.reply_text('What should I do with the group, Leader?', reply_markup=buttons)
+
+async def exit_mode(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_owner(update) or not in_private(update):
+        return
+    context.user_data.clear()
+    await update.message.reply_text('Back to normal chat, Leader.')
+
+# ---------- Text messages ----------
+async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_owner(update) or not in_private(update):
+        return
+    text = clean((update.message.text or '').strip())
+    if not text:
+        return
+    mode = context.user_data.get('mode')
+
+    if mode in ('announce', 'assignment'):
+        thread = context.user_data.setdefault('thread', [])
+        thread.append({'role': 'user', 'content': text})
+        await update.message.reply_text('Drafting...')
+        try:
+            post = await asyncio.to_thread(make_post, mode, thread)
+        except Exception as err:
+            print('Draft error:', err)
+            thread.pop()
+            await update.message.reply_text('Both models failed just now. Please try again in a minute.')
+            return
+        thread.append({'role': 'assistant', 'content': post})
+        context.user_data['draft'] = post
+        await update.message.reply_text(
+            post + '\n\n(Tell me what to change, or tap a button. /exit leaves this mode.)',
+            reply_markup=draft_buttons(),
+        )
+        return
+
+    if text.lower().startswith('remember'):
+        note = text[8:].lstrip(' :,-')
+        if note:
+            try:
+                await asyncio.to_thread(save_note, note)
+                await update.message.reply_text('Noted, Leader. I will remember that.')
+            except Exception as err:
+                print('Note error:', err)
+                await update.message.reply_text('I could not save that just now.')
+            return
+
+    try:
+        reply = await asyncio.to_thread(chat_reply, text)
+    except Exception as err:
+        print('Chat error:', err)
+        await update.message.reply_text('Both models failed just now. Please try again in a minute.')
+        return
+    await update.message.reply_text(reply)
+
+# ---------- Buttons ----------
 async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     if not query.from_user or query.from_user.id != OWNER_ID:
         await query.answer()
         return
     await query.answer()
-    text = context.user_data.get('draft')
-    if query.data == 'cancel' or not text:
-        context.user_data.pop('draft', None)
+    data = query.data
+
+    if data in ('lock', 'open'):
+        try:
+            if data == 'lock':
+                perms = ChatPermissions(can_send_messages=False)
+            else:
+                perms = ChatPermissions(
+                    can_send_messages=True,
+                    can_send_audios=True,
+                    can_send_documents=True,
+                    can_send_photos=True,
+                    can_send_videos=True,
+                    can_send_video_notes=True,
+                    can_send_voice_notes=True,
+                    can_send_polls=True,
+                    can_send_other_messages=True,
+                    can_add_web_page_previews=True,
+                )
+            await context.bot.set_chat_permissions(chat_id=GROUP_ID, permissions=perms)
+        except Exception as err:
+            print('Group error:', err)
+            await query.message.reply_text('I could not change the group. Check that I am an admin with permission to restrict members.')
+            return
         await query.edit_message_reply_markup(reply_markup=None)
-        await query.message.reply_text('Cancelled.')
+        await query.message.reply_text('Group locked.' if data == 'lock' else 'Group is open.')
         return
-    try:
-        await context.bot.send_message(chat_id=GROUP_ID, text=text)
-    except Exception as err:
-        print('Post error:', err)
-        await query.message.reply_text('I could not post to the group. Check that I am an admin there.')
+
+    draft = context.user_data.get('draft')
+    if data == 'cancel' or not draft:
+        context.user_data.clear()
+        await query.edit_message_reply_markup(reply_markup=None)
+        await query.message.reply_text('Cancelled. Back to normal chat.')
         return
-    context.user_data.pop('draft', None)
-    await query.edit_message_reply_markup(reply_markup=None)
-    await query.message.reply_text('Posted to the group.')
+
+    if data == 'post':
+        try:
+            await context.bot.send_message(chat_id=GROUP_ID, text=draft)
+        except Exception as err:
+            print('Post error:', err)
+            await query.message.reply_text('I could not post to the group. Check that I am an admin there.')
+            return
+        context.user_data.clear()
+        await query.edit_message_reply_markup(reply_markup=None)
+        await query.message.reply_text('Posted to the group. Back to normal chat.')
+
+async def after_start(app):
+    await app.bot.set_my_commands([
+        BotCommand('announce', 'Draft and post an announcement'),
+        BotCommand('assignment', 'Draft and post an assignment'),
+        BotCommand('group', 'Lock or open the group'),
+        BotCommand('exit', 'Leave announcement mode'),
+    ])
 
 def main():
     threading.Thread(target=run_web, daemon=True).start()
-    app = Application.builder().token(TOKEN).build()
+    app = Application.builder().token(TOKEN).post_init(after_start).build()
     app.add_handler(CommandHandler('start', start))
+    app.add_handler(CommandHandler('announce', announce))
+    app.add_handler(CommandHandler('assignment', assignment))
+    app.add_handler(CommandHandler('group', group_cmd))
+    app.add_handler(CommandHandler('exit', exit_mode))
     app.add_handler(CallbackQueryHandler(handle_button))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
     app.run_polling()
