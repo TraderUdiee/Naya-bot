@@ -29,75 +29,86 @@ BACKUP_MODEL = 'google/gemini-2.5-flash-lite'
 API_URL = 'https://openrouter.ai/api/v1/chat/completions'
 HISTORY_LIMIT = 10
 LAGOS = ZoneInfo('Africa/Lagos')
-SIGNOFF = 'Leader, Evolve Trading Community'
 
 supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
 
 CHAT_SYSTEM = (
     'You are Naya, the personal assistant and class captain of the Evolve Trading Community, '
-    'a forex trading class run by the user. Always call the user "Leader" or "Udiee" interchangeably. '
-    'In normal chat be warm, brief and natural, like a sharp assistant. '
+    'a forex trading class run by the user. In this private chat you may call the user "Leader" or "Udiee", '
+    'switching naturally, whichever feels right in the moment, the way a friendly colleague would. '
+    'Sound warm, relaxed and a little playful, not robotic. Keep replies fairly short, '
+    'but chat like a real person: react to what they say, add a touch of personality, '
+    'and never answer with only a dry one-liner unless the question is tiny. '
     'Never claim you posted anything to the group during normal chat. '
     'Posting only happens when the Leader uses the /announce or /assignment commands '
-    'and taps the Post button. If the Leader asks you to remember something, '
+    'and taps a Post button. If the Leader asks you to remember something, '
     'tell them to start the message with the word "remember".'
 )
 
-ANNOUNCE_SYSTEM = (
-    'You write announcements for the Evolve Trading Community group, which is a forex trading class. '
-    'The Leader gives you the content. Write the announcement for the class group. '
+STYLE_RULES = (
+    'You write for the Evolve Trading Community group, a forex trading class. '
+    'The group only ever hears from "Leader". Never write the name Udiee in a group post. '
     'Plain text only, no markdown symbols like asterisks or hashtags. '
-    'Never invent times, links, venues or prices. Leave out any detail you were not given. '
-    'Dates are different: always work them out from the calendar you are given and write them in full. '
-    'DEFAULT FORMAT, used unless the Leader asks for plain text or another style: '
-    'start with an emoji and a short heading in capitals, then short lines each starting with a fitting emoji, '
-    'for example a calendar for the day, a clock for the time, a pin for the venue, a note for extra details. '
-    'Only include lines you have details for. Keep it short and well spaced. '
-    'End every announcement with this exact sign-off on its own line: Leader, Evolve Trading Community. '
+    'Never invent times, links, venues, prices, reasons or tasks you were not given. '
+    'Dates are different: always work them out from the calendar you are given and write the weekday with the full date. '
+    'Every post follows this order: first the structured lines, then ONE short warm line of your own '
+    'speaking to the students, then the sign-off. '
+    'The sign-off is one line that starts with a short warm closing phrase that fits the post '
+    'and ends with "Leader, Evolve Trading Community". '
+    'Vary the closing phrase every time, for example: See you in class! / Show up ready to learn. / '
+    'Proud of you all. / Let us make it count. / Much love. '
+    'If the Leader gives you their own word for the students, use it in the closing phrase, '
+    'for example "Much love, your Leader, Evolve Trading Community". '
     'If the Leader asks you to change the draft, apply exactly that change to the previous draft '
-    'and reply with the full updated announcement only. '
-    'Reply with the announcement text only, no commentary.'
+    'and reply with the full updated post only. '
+    'Reply with the post text only, no commentary and no questions inside the post.'
+)
+
+ANNOUNCE_SYSTEM = (
+    STYLE_RULES +
+    ' This is an announcement. DEFAULT FORMAT unless the Leader asks for plain text or another style: '
+    'start with an emoji and a short heading in capitals, then short lines each starting with a fitting emoji, '
+    'for example a calendar for the day, a clock for the time, a pin for the venue, a note for the topic, '
+    'and a light bulb for extra details. Only include lines you have details for. Keep it short and well spaced.'
 )
 
 ASSIGNMENT_SYSTEM = (
-    'You write assignment posts for the Evolve Trading Community group, which is a forex trading class. '
-    'The Leader gives you the assignment details. Plain text only, no markdown symbols. '
-    'Never invent a task or link. Leave out anything not given. '
-    'Deadlines are different: if the Leader gives a relative deadline like "5 days from now", '
-    'work it out from the calendar you are given and write the weekday and full date. '
-    'DEFAULT FORMAT, unless the Leader asks for another style: '
-    'start with an emoji and the heading ASSIGNMENT in capitals, then lines each starting with a fitting emoji: '
-    'the task, the deadline, and how to submit. Submissions are made on Google Classroom, '
-    'so mention that in the how to submit line unless told otherwise. '
-    'Keep the task wording clear and easy to follow. '
-    'End with this exact sign-off on its own line: Leader, Evolve Trading Community. '
-    'If the Leader asks you to change the draft, apply exactly that change to the previous draft '
-    'and reply with the full updated post only. '
-    'Reply with the post text only, no commentary.'
+    STYLE_RULES +
+    ' This is an assignment post. If the Leader gives a relative deadline like "5 days from now", '
+    'work it out from the calendar and write the weekday and full date. '
+    'DEFAULT FORMAT unless told otherwise: start with an emoji and the heading ASSIGNMENT in capitals, '
+    'then lines each starting with a fitting emoji for the task, the deadline, and how to submit. '
+    'Submissions are made on Google Classroom, so mention that in the how to submit line unless told otherwise. '
+    'Keep the task wording clear and easy to follow.'
 )
 
 CANCEL_SYSTEM = (
-    'You write class cancellation notices for the Evolve Trading Community group, a forex trading class. '
-    'The first message gives the cancelled class details. Later messages from the Leader give the reason '
-    'and maybe a new date. Plain text only, no markdown symbols. '
-    'Never invent a reason or any detail you were not given. '
-    'If the Leader gives a new day, work out its full date from the calendar you are given. '
-    'If the Leader says there is no reason, simply do not mention a reason. '
-    'DEFAULT FORMAT, unless the Leader asks for another style: '
-    'start with the emoji ❌ and the heading CLASS CANCELLED in capitals. Use the ❌ emoji only on that heading. '
-    'Then lines each starting with a different fitting emoji, such as a book for the class, '
-    'a calendar for the date and time, a note for the reason, and a calendar for the new date if given. '
-    'Add one short, warm, respectful line apologising for the change. '
-    'End with this exact sign-off on its own line: Leader, Evolve Trading Community. '
-    'If the Leader asks you to change the draft, apply exactly that change to the previous draft '
-    'and reply with the full updated notice only. '
-    'Reply with the notice text only, no commentary.'
+    STYLE_RULES +
+    ' This is a class cancellation notice. The first message gives the cancelled class details. '
+    'Later messages from the Leader give the reason and maybe a new date. '
+    'Never invent a reason. If the Leader says there is no reason, do not mention one. '
+    'Sound like a calm, soft-spoken receptionist: sincerely apologetic, kind and respectful, '
+    'for example "We are so sorry for the inconvenience and thank you for understanding." '
+    'DEFAULT FORMAT: start with the emoji ❌ and the heading CLASS CANCELLED in capitals. '
+    'Use the ❌ emoji only on that heading. Then lines each starting with a different fitting emoji '
+    'for the class, its date and time, the reason if given, and the new date if given.'
+)
+
+RESCHEDULE_SYSTEM = (
+    STYLE_RULES +
+    ' This is a class rescheduled notice. The first message gives the old class details and the new day and time. '
+    'Sound like a calm, soft-spoken receptionist: apologetic for the change, kind and respectful. '
+    'Never invent a reason. Only mention a reason if the Leader gave one. '
+    'DEFAULT FORMAT: start with the emoji 🔄 and the heading CLASS RESCHEDULED in capitals. '
+    'Then lines each starting with a fitting emoji showing the class, the old date and time with the word '
+    '"was", and the new date and time with the word "now", and the venue if known.'
 )
 
 SYSTEMS = {
     'announce': ANNOUNCE_SYSTEM,
     'assignment': ASSIGNMENT_SYSTEM,
     'cancel': CANCEL_SYSTEM,
+    'reschedule': RESCHEDULE_SYSTEM,
 }
 
 # ---------- Tiny web server so UptimeRobot can keep Render awake ----------
@@ -199,6 +210,15 @@ def make_post(mode, history):
     return ask([{'role': 'system', 'content': system}] + history)
 
 # ---------- Class schedule ----------
+def parse_start(value):
+    value = str(value).strip().replace(' ', 'T')
+    for fmt in ('%Y-%m-%dT%H:%M:%S', '%Y-%m-%dT%H:%M'):
+        try:
+            return datetime.strptime(value, fmt).replace(tzinfo=LAGOS)
+        except ValueError:
+            continue
+    raise ValueError(f'Could not read the time: {value}')
+
 def extract_class(post_text, leader_words=''):
     now = datetime.now(LAGOS)
     system = (
@@ -221,12 +241,30 @@ def extract_class(post_text, leader_words=''):
     if not match:
         return None
     data = json.loads(match.group(0))
-    local = datetime.strptime(data['starts_at'], '%Y-%m-%dT%H:%M').replace(tzinfo=LAGOS)
     return {
         'title': clean(str(data.get('title') or 'Class'))[:120],
-        'starts_at': local,
+        'starts_at': parse_start(data['starts_at']),
         'venue': clean(str(data['venue'])) if data.get('venue') else None,
     }
+
+def extract_new_time(text):
+    now = datetime.now(LAGOS)
+    system = (
+        f'Right now it is {now.strftime("%A %Y-%m-%d %H:%M")} in Lagos, Nigeria (Africa/Lagos). '
+        'Find the new class start time in the message. Reply with ONLY a JSON object: '
+        '{"starts_at": "YYYY-MM-DDTHH:MM"} in Lagos local time on a 24 hour clock. '
+        'Resolve day names to the NEXT matching date counted from now. 9pm means 21:00. '
+        'If there is no clear day and time, reply with exactly: NONE'
+    )
+    raw = ask([
+        {'role': 'system', 'content': system},
+        {'role': 'user', 'content': text},
+    ], max_tokens=100)
+    print('New time raw reply:', raw[:200])
+    match = re.search(r'\{.*\}', raw, re.S)
+    if not match:
+        return None
+    return parse_start(json.loads(match.group(0))['starts_at'])
 
 def save_class(info):
     supabase.table('naya_classes').insert({
@@ -276,11 +314,16 @@ def reminder_text(kind, row):
     lines.append(f'📅 {fmt_local(start)}')
     if row.get('venue'):
         lines.append(f'📍 {row["venue"]}')
-    if kind == 'live':
-        lines.append('')
-        lines.append('Join the voice chat in the group now.')
     lines.append('')
-    lines.append(SIGNOFF)
+    if kind == 'day':
+        lines.append('Get your notes ready, see you tomorrow!')
+        lines.append('Leader, Evolve Trading Community')
+    elif kind == 'hour':
+        lines.append('One hour to go. Settle in and bring your questions!')
+        lines.append('Leader, Evolve Trading Community')
+    else:
+        lines.append('Join the voice chat in the group now. We are starting!')
+        lines.append('Leader, Evolve Trading Community')
     return '\n'.join(lines)
 
 async def reminder_loop(app):
@@ -320,11 +363,19 @@ def draft_buttons(mode):
     ]]
     if mode == 'announce':
         rows.append([InlineKeyboardButton('Post and set reminders', callback_data='postremind')])
-    if mode == 'cancel':
+    if mode == 'reschedule':
+        rows.append([InlineKeyboardButton('Post, pin and set reminders', callback_data='postreschedule')])
+    if mode in ('cancel', 'reschedule'):
         rows.append([InlineKeyboardButton("Don't notify group", callback_data='skipnotice')])
     else:
         rows.append([InlineKeyboardButton('Cancel', callback_data='cancel')])
     return InlineKeyboardMarkup(rows)
+
+def with_prompt(post):
+    return (
+        post + '\n\nDo you have a word for the students, Leader? Tell me and I will add it. '
+        'Or tell me anything else to change, or tap a button. /exit leaves this mode.'
+    )
 
 # ---------- Commands ----------
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -332,9 +383,9 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     context.user_data.clear()
     await update.message.reply_text(
-        'Hello Leader, Naya here. We can chat normally. '
-        'Use /announce for an announcement, /assignment for an assignment, '
-        '/classes to see scheduled classes, and /group to lock or open the group.'
+        'Hey Leader, Naya reporting for duty. We can just chat, or use the menu: '
+        '/announce for announcements, /assignment for assignments, '
+        '/classes to see or change scheduled classes, and /group to lock or open the group.'
     )
 
 async def announce(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -344,8 +395,8 @@ async def announce(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data['mode'] = 'announce'
     context.user_data['thread'] = []
     await update.message.reply_text(
-        'Announcement mode. What do you want to announce, Leader? '
-        'You can tell me to change the draft as many times as you like.'
+        'Announcement mode. What are we telling the class, Leader? '
+        'Give me the details, and you can ask me to tweak the draft as many times as you like.'
     )
 
 async def assignment(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -355,7 +406,7 @@ async def assignment(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data['mode'] = 'assignment'
     context.user_data['thread'] = []
     await update.message.reply_text(
-        'Assignment mode. Tell me the task, the deadline and how they should submit.'
+        'Assignment mode. Tell me the task, the deadline and how they should submit, and I will draft it.'
     )
 
 async def group_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -371,7 +422,7 @@ async def exit_mode(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_owner(update) or not in_private(update):
         return
     context.user_data.clear()
-    await update.message.reply_text('Back to normal chat, Leader.')
+    await update.message.reply_text('All good, we are back to normal chat. What is next?')
 
 async def classes_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_owner(update) or not in_private(update):
@@ -380,20 +431,21 @@ async def classes_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         rows = await asyncio.to_thread(upcoming_classes)
     except Exception as err:
         print('Classes error:', err)
-        await update.message.reply_text('I could not read the schedule just now.')
+        await update.message.reply_text('I could not read the schedule just now. Please try again in a moment.')
         return
     if not rows:
-        await update.message.reply_text('No classes scheduled, Leader.')
+        await update.message.reply_text('Nothing on the schedule right now, Leader.')
         return
     for row in rows:
         start = parse_ts(row['starts_at'])
         text = f'📚 {row["title"]}\n📅 {fmt_local(start)}'
         if row.get('venue'):
             text += f'\n📍 {row["venue"]}'
-        button = InlineKeyboardMarkup([[
-            InlineKeyboardButton('Cancel this class', callback_data=f'cancelclass:{row["id"]}')
+        buttons = InlineKeyboardMarkup([[
+            InlineKeyboardButton('Reschedule', callback_data=f'resched:{row["id"]}'),
+            InlineKeyboardButton('Cancel this class', callback_data=f'cancelclass:{row["id"]}'),
         ]])
-        await update.message.reply_text(text, reply_markup=button)
+        await update.message.reply_text(text, reply_markup=buttons)
 
 # ---------- Text messages ----------
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -404,23 +456,59 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     mode = context.user_data.get('mode')
 
-    if mode in ('announce', 'assignment', 'cancel'):
+    if mode == 'reschedule_wait':
+        try:
+            new_start = await asyncio.to_thread(extract_new_time, text)
+        except Exception as err:
+            print('New time error:', err)
+            new_start = None
+        if not new_start:
+            await update.message.reply_text(
+                'I could not catch the new day and time. Tell me again, like "Monday at 9pm".'
+            )
+            return
+        if new_start <= datetime.now(LAGOS):
+            await update.message.reply_text('That time is already in the past. Give me a future day and time.')
+            return
+        row = context.user_data['old_class']
+        old_start = parse_ts(row['starts_at'])
+        details = (
+            f'Class rescheduled. Title: {row["title"]}. '
+            f'Old date and time: {fmt_local(old_start)} Lagos time. '
+            f'New date and time: {fmt_local(new_start)} Lagos time.'
+        )
+        if row.get('venue'):
+            details += f' Venue: {row["venue"]}.'
+        context.user_data['new_start'] = new_start
+        context.user_data['mode'] = 'reschedule'
+        context.user_data['thread'] = [{'role': 'user', 'content': details}]
+        await update.message.reply_text('Got it, drafting the notice...')
+        try:
+            post = await asyncio.to_thread(make_post, 'reschedule', context.user_data['thread'])
+        except Exception as err:
+            print('Draft error:', err)
+            await update.message.reply_text('Both of my models failed just now. Please send the time again in a minute.')
+            context.user_data['mode'] = 'reschedule_wait'
+            return
+        context.user_data['thread'].append({'role': 'assistant', 'content': post})
+        context.user_data['draft'] = post
+        await update.message.reply_text(with_prompt(post), reply_markup=draft_buttons('reschedule'))
+        return
+
+    if mode in ('announce', 'assignment', 'cancel', 'reschedule'):
         thread = context.user_data.setdefault('thread', [])
         thread.append({'role': 'user', 'content': text})
-        await update.message.reply_text('Drafting...')
+        await update.message.reply_text('On it, drafting...')
         try:
             post = await asyncio.to_thread(make_post, mode, thread)
         except Exception as err:
             print('Draft error:', err)
             thread.pop()
-            await update.message.reply_text('Both models failed just now. Please try again in a minute.')
+            await update.message.reply_text('Both of my models failed just now. Please try again in a minute.')
             return
         thread.append({'role': 'assistant', 'content': post})
         context.user_data['draft'] = post
-        await update.message.reply_text(
-            post + '\n\n(Tell me what to change, or tap a button. /exit leaves this mode.)',
-            reply_markup=draft_buttons(mode),
-        )
+        await update.message.reply_text(with_prompt(post), reply_markup=draft_buttons(mode))
         return
 
     if text.lower().startswith('remember'):
@@ -428,21 +516,34 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if note:
             try:
                 await asyncio.to_thread(save_note, note)
-                await update.message.reply_text('Noted, Leader. I will remember that.')
+                await update.message.reply_text('Got it, I have saved that and I will remember it.')
             except Exception as err:
                 print('Note error:', err)
-                await update.message.reply_text('I could not save that just now.')
+                await update.message.reply_text('I could not save that just now. Please try again.')
             return
 
     try:
         reply = await asyncio.to_thread(chat_reply, text)
     except Exception as err:
         print('Chat error:', err)
-        await update.message.reply_text('Both models failed just now. Please try again in a minute.')
+        await update.message.reply_text('Both of my models failed just now. Please try again in a minute.')
         return
     await update.message.reply_text(reply)
 
 # ---------- Buttons ----------
+async def post_to_group(context, text, pin):
+    sent = await context.bot.send_message(chat_id=GROUP_ID, text=text)
+    pinned = False
+    pin_error = False
+    if pin:
+        try:
+            await context.bot.pin_chat_message(chat_id=GROUP_ID, message_id=sent.message_id)
+            pinned = True
+        except Exception as err:
+            print('Pin error:', err)
+            pin_error = True
+    return pinned, pin_error
+
 async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     if not query.from_user or query.from_user.id != OWNER_ID:
@@ -451,6 +552,19 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await query.answer()
     data = query.data
 
+    try:
+        await handle_button_inner(query, context, data)
+    except Exception as err:
+        print('Button error:', repr(err))
+        try:
+            await query.message.reply_text(
+                'Something went wrong on my side, Leader. Please check the group to see what went through, '
+                'and tell me what you saw so we can fix it.'
+            )
+        except Exception:
+            pass
+
+async def handle_button_inner(query, context, data):
     if data in ('lock', 'open'):
         try:
             if data == 'lock':
@@ -471,25 +585,25 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await context.bot.set_chat_permissions(chat_id=GROUP_ID, permissions=perms)
         except Exception as err:
             print('Group error:', err)
-            await query.message.reply_text('I could not change the group. Check that I am an admin with permission to restrict members.')
+            await query.message.reply_text(
+                'I could not change the group. Please check that I am an admin with the Ban Users permission.'
+            )
             return
         await query.edit_message_reply_markup(reply_markup=None)
-        await query.message.reply_text('Group locked.' if data == 'lock' else 'Group is open.')
+        if data == 'lock':
+            await query.message.reply_text('Done, Leader. The group is locked, so only admins can post now. Tap /group again when you want it open.')
+        else:
+            await query.message.reply_text('Done, Leader. The group is open and everyone can chat again.')
         return
 
     if data.startswith('cancelclass:'):
         class_id = int(data.split(':')[1])
-        try:
-            row = await asyncio.to_thread(get_class, class_id)
-            await asyncio.to_thread(cancel_class, class_id)
-        except Exception as err:
-            print('Cancel class error:', err)
-            await query.message.reply_text('I could not cancel that class just now.')
-            return
+        row = await asyncio.to_thread(get_class, class_id)
+        await asyncio.to_thread(cancel_class, class_id)
         await query.edit_message_reply_markup(reply_markup=None)
         context.user_data.clear()
         if not row:
-            await query.message.reply_text('Class cancelled. No more reminders for it.')
+            await query.message.reply_text('Done. The class is cancelled and its reminders are stopped.')
             return
         start = parse_ts(row['starts_at'])
         details = f'Class cancelled. Title: {row["title"]}. Date and time: {fmt_local(start)} Lagos time.'
@@ -498,71 +612,106 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data['mode'] = 'cancel'
         context.user_data['thread'] = [{'role': 'user', 'content': details}]
         await query.message.reply_text(
-            'Class cancelled and its reminders are stopped, Leader. '
-            'Do you want to tell the group? Send me the reason or the new date and I will draft the notice. '
-            'Say "no reason" for a plain notice, or tap /exit to tell them nothing.'
+            'Done, Leader. The class is cancelled and all its reminders are stopped. '
+            'Do you want me to tell the group? Send me the reason or a new date and I will draft a gentle notice. '
+            'Say "no reason" for a plain one, or tap /exit if you would rather tell them nothing.'
+        )
+        return
+
+    if data.startswith('resched:'):
+        class_id = int(data.split(':')[1])
+        row = await asyncio.to_thread(get_class, class_id)
+        await query.edit_message_reply_markup(reply_markup=None)
+        if not row:
+            await query.message.reply_text('I could not find that class. Try /classes again.')
+            return
+        context.user_data.clear()
+        context.user_data['mode'] = 'reschedule_wait'
+        context.user_data['old_class'] = row
+        await query.message.reply_text(
+            'Sure thing, Leader. When is the new class? Tell me the day and time, like "Monday at 9pm". '
+            'Add a reason too if you want it in the notice.'
         )
         return
 
     if data == 'saveclass':
         info = context.user_data.get('pending_class')
         if not info:
-            await query.message.reply_text('I lost that class detail. Please run /announce again.')
+            await query.message.reply_text('I lost the class details. Please run /announce again.')
             return
-        try:
-            await asyncio.to_thread(save_class, info)
-        except Exception as err:
-            print('Save class error:', err)
-            await query.message.reply_text('I could not save the class just now.')
-            return
+        await asyncio.to_thread(save_class, info)
         context.user_data.clear()
         await query.edit_message_reply_markup(reply_markup=None)
-        await query.message.reply_text('Saved. I will remind the group a day before, an hour before, and when class is live.')
+        await query.message.reply_text(
+            f'All set, Leader. I saved {info["title"]} for {fmt_local(info["starts_at"])} Lagos time. '
+            'I will remind the group a day before, an hour before, and when class goes live.'
+        )
         return
 
     if data == 'skipclass':
         context.user_data.clear()
         await query.edit_message_reply_markup(reply_markup=None)
-        await query.message.reply_text('Okay, no reminders for that one.')
+        await query.message.reply_text('No problem, no reminders for that one. Anything else?')
         return
 
     if data == 'skipnotice':
         context.user_data.clear()
         await query.edit_message_reply_markup(reply_markup=None)
-        await query.message.reply_text('Okay, the group was not told. The class stays cancelled.')
+        await query.message.reply_text('Okay, I have not told the group anything. The old class stays cancelled.')
         return
 
     draft = context.user_data.get('draft')
     if data == 'cancel' or not draft:
         context.user_data.clear()
         await query.edit_message_reply_markup(reply_markup=None)
-        await query.message.reply_text('Cancelled. Back to normal chat.')
+        await query.message.reply_text('Cancelled, nothing was posted. Back to normal chat.')
         return
 
-    if data in ('post', 'postpin', 'postremind'):
+    if data in ('post', 'postpin', 'postremind', 'postreschedule'):
+        mode = context.user_data.get('mode')
+        pin = data in ('postpin', 'postreschedule')
         try:
-            sent = await context.bot.send_message(chat_id=GROUP_ID, text=draft)
+            pinned, pin_error = await post_to_group(context, draft, pin)
         except Exception as err:
             print('Post error:', err)
-            await query.message.reply_text('I could not post to the group. Check that I am an admin there.')
+            await query.message.reply_text(
+                'I could not post to the group. Please check that I am still an admin there.'
+            )
             return
         await query.edit_message_reply_markup(reply_markup=None)
 
-        if data == 'postpin':
+        if data == 'post' or data == 'postpin':
             context.user_data.clear()
-            try:
-                await context.bot.pin_chat_message(chat_id=GROUP_ID, message_id=sent.message_id)
-                await query.message.reply_text('Posted and pinned. Back to normal chat.')
-            except Exception as err:
-                print('Pin error:', err)
+            if data == 'post':
+                await query.message.reply_text('Done, Leader. Your post is up in the group. Anything else?')
+            elif pinned:
+                await query.message.reply_text('Done, Leader. Your post is up in the group and pinned at the top. Anything else?')
+            else:
                 await query.message.reply_text(
-                    'Posted, but I could not pin it. Switch on "Pin Messages" in my admin rights in the group.'
+                    'Your post is up in the group, but I could not pin it. '
+                    'Please switch on "Pin Messages" in my admin rights there.'
                 )
             return
 
-        if data == 'post':
+        if data == 'postreschedule':
+            new_start = context.user_data.get('new_start')
+            old = context.user_data.get('old_class')
             context.user_data.clear()
-            await query.message.reply_text('Posted to the group. Back to normal chat.')
+            if not new_start or not old:
+                await query.message.reply_text('The notice is posted, but I lost the new time, so no reminders were set.')
+                return
+            await asyncio.to_thread(cancel_class, old['id'])
+            await asyncio.to_thread(save_class, {
+                'title': old['title'],
+                'starts_at': new_start,
+                'venue': old.get('venue'),
+            })
+            note = '' if pinned else ' I could not pin it though, so please switch on "Pin Messages" in my admin rights.'
+            await query.message.reply_text(
+                f'Done, Leader. The rescheduled notice is up in the group.{note} '
+                f'The old class is cancelled, and I saved the new one for {fmt_local(new_start)} Lagos time. '
+                'I will remind everyone a day before, an hour before, and when class goes live.'
+            )
             return
 
         thread = context.user_data.get('thread') or []
@@ -570,14 +719,19 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         try:
             info = await asyncio.to_thread(extract_class, draft, leader_words)
         except Exception as err:
-            print('Extract error:', err)
+            print('Extract error:', repr(err))
             info = None
         context.user_data.clear()
         if not info:
-            await query.message.reply_text('Posted. I could not find a clear day and time in it, so no reminders were set.')
+            await query.message.reply_text(
+                'Your announcement is up in the group, Leader, but I could not work out the day and time, '
+                'so I set no reminders. Tell me the day and time again and I will help.'
+            )
             return
         if info['starts_at'] <= datetime.now(LAGOS):
-            await query.message.reply_text('Posted. That time is already in the past, so I set no reminders.')
+            await query.message.reply_text(
+                'Your announcement is up in the group. That time has already passed, so I set no reminders.'
+            )
             return
         context.user_data['pending_class'] = info
         buttons = InlineKeyboardMarkup([[
@@ -588,7 +742,7 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if info['venue']:
             summary += f'\n📍 {info["venue"]}'
         await query.message.reply_text(
-            'Posted. Should I remind the group about this class?\n\n' + summary,
+            'Your announcement is up in the group, Leader. Should I remind everyone about this class?\n\n' + summary,
             reply_markup=buttons,
         )
 
@@ -596,9 +750,9 @@ async def after_start(app):
     await app.bot.set_my_commands([
         BotCommand('announce', 'Draft and post an announcement'),
         BotCommand('assignment', 'Draft and post an assignment'),
-        BotCommand('classes', 'See or cancel scheduled classes'),
+        BotCommand('classes', 'See, reschedule or cancel classes'),
         BotCommand('group', 'Lock or open the group'),
-        BotCommand('exit', 'Leave announcement mode'),
+        BotCommand('exit', 'Leave the current mode'),
     ])
     app.create_task(reminder_loop(app))
 
