@@ -35,7 +35,7 @@ supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
 
 CHAT_SYSTEM = (
     'You are Naya, the personal assistant and class captain of the Evolve Trading Community, '
-    'a forex trading class run by the user. Always call the user "Leader" or "Udiee". '
+    'a forex trading class run by the user. Always call the user "Leader". '
     'In normal chat be warm, brief and natural, like a sharp assistant. '
     'Never claim you posted anything to the group during normal chat. '
     'Posting only happens when the Leader uses the /announce or /assignment commands '
@@ -72,6 +72,28 @@ ASSIGNMENT_SYSTEM = (
     'and reply with the full updated post only. '
     'Reply with the post text only, no commentary.'
 )
+
+CANCEL_SYSTEM = (
+    'You write class cancellation notices for the Evolve Trading Community group, a forex trading class. '
+    'The first message gives the cancelled class details. Later messages from the Leader give the reason '
+    'and maybe a new date. Plain text only, no markdown symbols. '
+    'Never invent a reason, a new date or any detail you were not given. '
+    'If the Leader says there is no reason, simply do not mention a reason. '
+    'DEFAULT FORMAT, unless the Leader asks for another style: '
+    'start with the emoji ❌ and the heading CLASS CANCELLED in capitals, then lines each starting with a '
+    'fitting emoji: the class and its date and time, then the reason if given, then the new date if given. '
+    'Add one short, warm, respectful line apologising for the change. '
+    'End with this exact sign-off on its own line: Leader, Evolve Trading Community. '
+    'If the Leader asks you to change the draft, apply exactly that change to the previous draft '
+    'and reply with the full updated notice only. '
+    'Reply with the notice text only, no commentary.'
+)
+
+SYSTEMS = {
+    'announce': ANNOUNCE_SYSTEM,
+    'assignment': ASSIGNMENT_SYSTEM,
+    'cancel': CANCEL_SYSTEM,
+}
 
 # ---------- Tiny web server so UptimeRobot can keep Render awake ----------
 web = Flask(__name__)
@@ -146,7 +168,7 @@ def chat_reply(user_text):
     return reply
 
 def make_post(mode, history):
-    system = ANNOUNCE_SYSTEM if mode == 'announce' else ASSIGNMENT_SYSTEM
+    system = SYSTEMS.get(mode, ANNOUNCE_SYSTEM)
     notes = load_notes()
     if notes:
         system += ' Facts about the class: ' + ' | '.join(notes)
@@ -199,6 +221,10 @@ def upcoming_classes():
         .execute()
     )
     return res.data
+
+def get_class(class_id):
+    res = supabase.table('naya_classes').select('*').eq('id', class_id).limit(1).execute()
+    return res.data[0] if res.data else None
 
 def cancel_class(class_id):
     supabase.table('naya_classes').update({'cancelled': True}).eq('id', class_id).execute()
@@ -264,13 +290,16 @@ def in_private(update):
     return update.effective_chat and update.effective_chat.type == 'private'
 
 def draft_buttons(mode):
-    row = [
+    rows = [[
         InlineKeyboardButton('Post to group', callback_data='post'),
-        InlineKeyboardButton('Cancel', callback_data='cancel'),
-    ]
-    rows = [row]
+        InlineKeyboardButton('Post and pin', callback_data='postpin'),
+    ]]
     if mode == 'announce':
         rows.append([InlineKeyboardButton('Post and set reminders', callback_data='postremind')])
+    if mode == 'cancel':
+        rows.append([InlineKeyboardButton("Don't notify group", callback_data='skipnotice')])
+    else:
+        rows.append([InlineKeyboardButton('Cancel', callback_data='cancel')])
     return InlineKeyboardMarkup(rows)
 
 # ---------- Commands ----------
@@ -351,7 +380,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     mode = context.user_data.get('mode')
 
-    if mode in ('announce', 'assignment'):
+    if mode in ('announce', 'assignment', 'cancel'):
         thread = context.user_data.setdefault('thread', [])
         thread.append({'role': 'user', 'content': text})
         await update.message.reply_text('Drafting...')
@@ -427,13 +456,28 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if data.startswith('cancelclass:'):
         class_id = int(data.split(':')[1])
         try:
+            row = await asyncio.to_thread(get_class, class_id)
             await asyncio.to_thread(cancel_class, class_id)
         except Exception as err:
             print('Cancel class error:', err)
             await query.message.reply_text('I could not cancel that class just now.')
             return
         await query.edit_message_reply_markup(reply_markup=None)
-        await query.message.reply_text('Class cancelled. No more reminders for it. Use /announce if you want to tell the group.')
+        context.user_data.clear()
+        if not row:
+            await query.message.reply_text('Class cancelled. No more reminders for it.')
+            return
+        start = parse_ts(row['starts_at'])
+        details = f'Class cancelled. Title: {row["title"]}. Date and time: {fmt_local(start)} Lagos time.'
+        if row.get('venue'):
+            details += f' Venue: {row["venue"]}.'
+        context.user_data['mode'] = 'cancel'
+        context.user_data['thread'] = [{'role': 'user', 'content': details}]
+        await query.message.reply_text(
+            'Class cancelled and its reminders are stopped, Leader. '
+            'Do you want to tell the group? Send me the reason or the new date and I will draft the notice. '
+            'Say "no reason" for a plain notice, or tap /exit to tell them nothing.'
+        )
         return
 
     if data == 'saveclass':
@@ -458,6 +502,12 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.message.reply_text('Okay, no reminders for that one.')
         return
 
+    if data == 'skipnotice':
+        context.user_data.clear()
+        await query.edit_message_reply_markup(reply_markup=None)
+        await query.message.reply_text('Okay, the group was not told. The class stays cancelled.')
+        return
+
     draft = context.user_data.get('draft')
     if data == 'cancel' or not draft:
         context.user_data.clear()
@@ -465,18 +515,32 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.message.reply_text('Cancelled. Back to normal chat.')
         return
 
-    if data in ('post', 'postremind'):
+    if data in ('post', 'postpin', 'postremind'):
         try:
-            await context.bot.send_message(chat_id=GROUP_ID, text=draft)
+            sent = await context.bot.send_message(chat_id=GROUP_ID, text=draft)
         except Exception as err:
             print('Post error:', err)
             await query.message.reply_text('I could not post to the group. Check that I am an admin there.')
             return
         await query.edit_message_reply_markup(reply_markup=None)
+
+        if data == 'postpin':
+            context.user_data.clear()
+            try:
+                await context.bot.pin_chat_message(chat_id=GROUP_ID, message_id=sent.message_id)
+                await query.message.reply_text('Posted and pinned. Back to normal chat.')
+            except Exception as err:
+                print('Pin error:', err)
+                await query.message.reply_text(
+                    'Posted, but I could not pin it. Switch on "Pin Messages" in my admin rights in the group.'
+                )
+            return
+
         if data == 'post':
             context.user_data.clear()
             await query.message.reply_text('Posted to the group. Back to normal chat.')
             return
+
         thread = context.user_data.get('thread') or []
         leader_words = '\n'.join(m['content'] for m in thread if m['role'] == 'user')
         try:
