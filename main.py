@@ -35,7 +35,7 @@ supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
 
 CHAT_SYSTEM = (
     'You are Naya, the personal assistant and class captain of the Evolve Trading Community, '
-    'a forex trading class run by the user. Always call the user "Leader". '
+    'a forex trading class run by the user. Always call the user "Leader" or "Udiee" interchangeably. '
     'In normal chat be warm, brief and natural, like a sharp assistant. '
     'Never claim you posted anything to the group during normal chat. '
     'Posting only happens when the Leader uses the /announce or /assignment commands '
@@ -47,7 +47,8 @@ ANNOUNCE_SYSTEM = (
     'You write announcements for the Evolve Trading Community group, which is a forex trading class. '
     'The Leader gives you the content. Write the announcement for the class group. '
     'Plain text only, no markdown symbols like asterisks or hashtags. '
-    'Never invent dates, times, links, venues or prices. Leave out any detail you were not given. '
+    'Never invent times, links, venues or prices. Leave out any detail you were not given. '
+    'Dates are different: always work them out from the calendar you are given and write them in full. '
     'DEFAULT FORMAT, used unless the Leader asks for plain text or another style: '
     'start with an emoji and a short heading in capitals, then short lines each starting with a fitting emoji, '
     'for example a calendar for the day, a clock for the time, a pin for the venue, a note for extra details. '
@@ -61,7 +62,9 @@ ANNOUNCE_SYSTEM = (
 ASSIGNMENT_SYSTEM = (
     'You write assignment posts for the Evolve Trading Community group, which is a forex trading class. '
     'The Leader gives you the assignment details. Plain text only, no markdown symbols. '
-    'Never invent a task, deadline or link. Leave out anything not given. '
+    'Never invent a task or link. Leave out anything not given. '
+    'Deadlines are different: if the Leader gives a relative deadline like "5 days from now", '
+    'work it out from the calendar you are given and write the weekday and full date. '
     'DEFAULT FORMAT, unless the Leader asks for another style: '
     'start with an emoji and the heading ASSIGNMENT in capitals, then lines each starting with a fitting emoji: '
     'the task, the deadline, and how to submit. Submissions are made on Google Classroom, '
@@ -77,11 +80,13 @@ CANCEL_SYSTEM = (
     'You write class cancellation notices for the Evolve Trading Community group, a forex trading class. '
     'The first message gives the cancelled class details. Later messages from the Leader give the reason '
     'and maybe a new date. Plain text only, no markdown symbols. '
-    'Never invent a reason, a new date or any detail you were not given. '
+    'Never invent a reason or any detail you were not given. '
+    'If the Leader gives a new day, work out its full date from the calendar you are given. '
     'If the Leader says there is no reason, simply do not mention a reason. '
     'DEFAULT FORMAT, unless the Leader asks for another style: '
-    'start with the emoji ❌ and the heading CLASS CANCELLED in capitals, then lines each starting with a '
-    'fitting emoji: the class and its date and time, then the reason if given, then the new date if given. '
+    'start with the emoji ❌ and the heading CLASS CANCELLED in capitals. Use the ❌ emoji only on that heading. '
+    'Then lines each starting with a different fitting emoji, such as a book for the class, '
+    'a calendar for the date and time, a note for the reason, and a calendar for the new date if given. '
     'Add one short, warm, respectful line apologising for the change. '
     'End with this exact sign-off on its own line: Leader, Evolve Trading Community. '
     'If the Leader asks you to change the draft, apply exactly that change to the previous draft '
@@ -110,6 +115,25 @@ def run_web():
 def clean(text):
     text = text.encode('utf-8', 'ignore').decode('utf-8', 'ignore')
     return re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]', '', text)
+
+# ---------- Today's date and calendar, so Naya always knows ----------
+def date_context():
+    now = datetime.now(LAGOS)
+    days = []
+    for i in range(1, 15):
+        d = now + timedelta(days=i)
+        days.append(d.strftime('%A %d %B').replace(' 0', ' '))
+    today = now.strftime('%A %d %B %Y').replace(' 0', ' ')
+    return (
+        f' TODAY IS {today}, and the time in Lagos, Nigeria is {now.strftime("%H:%M")}. '
+        'The next 14 days are: ' + ', '.join(days) + '. '
+        'Always use this calendar to work out dates. '
+        'When the Leader gives a day name like Monday, it means the next one in the calendar. '
+        'When the Leader says tomorrow, or a number of days from now, count from today. '
+        'Whenever you mention a day in a post, write the weekday together with the date, '
+        'for example Monday 21 December. '
+        'Never ask the Leader for the date, and never write placeholders like "date to be confirmed".'
+    )
 
 # ---------- AI with automatic backup ----------
 def ask_model(model, messages, max_tokens=700):
@@ -157,7 +181,7 @@ def save_note(note):
 
 def chat_reply(user_text):
     notes = load_notes()
-    system = CHAT_SYSTEM
+    system = CHAT_SYSTEM + date_context()
     if notes:
         system += ' Facts the Leader asked you to remember: ' + ' | '.join(notes)
     history = load_history()
@@ -168,7 +192,7 @@ def chat_reply(user_text):
     return reply
 
 def make_post(mode, history):
-    system = SYSTEMS.get(mode, ANNOUNCE_SYSTEM)
+    system = SYSTEMS.get(mode, ANNOUNCE_SYSTEM) + date_context()
     notes = load_notes()
     if notes:
         system += ' Facts about the class: ' + ' | '.join(notes)
