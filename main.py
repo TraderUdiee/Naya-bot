@@ -23,7 +23,7 @@ OPENROUTER_KEY = os.environ['OPENROUTER_KEY']
 SUPABASE_URL = os.environ['SUPABASE_URL']
 SUPABASE_KEY = os.environ['SUPABASE_KEY']
 
-MAIN_MODEL = 'deepseek/deepseek-v4.1-flash-1017'
+MAIN_MODEL = 'anthropic/claude-haiku-5.5'
 BACKUP_MODEL = 'google/gemini-2.5-flash-lite'
 API_URL = 'https://openrouter.ai/api/v1/chat/completions'
 HISTORY_LIMIT = 10
