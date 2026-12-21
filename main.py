@@ -1,6 +1,7 @@
 import os
 import re
 import json
+import random
 import asyncio
 import threading
 import uuid
@@ -27,10 +28,12 @@ SUPABASE_KEY = os.environ['SUPABASE_KEY']
 ALPHA_URL = os.environ.get('ALPHA_URL', '')
 ALPHA_SECRET = os.environ.get('ALPHA_SECRET', '')
 
-MAIN_MODEL = 'anthropic/claude-haiku-5.5'
-BACKUP_MODEL = 'google/gemini-2.5-flash-lite'
+# Change these two in Render (no GitHub edit needed) to switch models.
+MAIN_MODEL = os.environ.get('NAYA_MODEL') or 'anthropic/claude-haiku-5.5'
+BACKUP_MODEL = os.environ.get('NAYA_BACKUP_MODEL') or 'google/gemini-2.5-flash-lite'
 API_URL = 'https://openrouter.ai/api/v1/chat/completions'
-HISTORY_LIMIT = 10
+HISTORY_LIMIT = 30      # chat messages kept word for word
+SUMMARY_BATCH = 20      # when this many extra pile up, older ones are folded into the summary
 LAGOS = ZoneInfo('Africa/Lagos')
 
 # The four class groups. These are the same group IDs Emre uses.
@@ -77,10 +80,15 @@ CHAT_SYSTEM = (
     'Sound warm, relaxed and a little playful, not robotic. Keep replies fairly short, '
     'but chat like a real person: react to what they say, add a touch of personality, '
     'and never answer with only a dry one-liner unless the question is tiny. '
+    'Below you are given what you remember from earlier chats, the current class schedule and the posts '
+    'you recently made to the groups. Use them to answer questions and to stay in context. '
+    'Never make up posts or classes that are not listed there. '
     'Never claim you posted anything to a group during normal chat. '
     'Posting only happens when the Leader uses the /announce or /assignment commands, '
-    'picks a group, and taps a Post button. If the Leader asks you to remember something, '
-    'tell them to start the message with the word "remember".'
+    'picks a group, and taps a Post button. '
+    'You cannot edit or delete a message that is already in a group. If the Leader wants a correction, '
+    'offer to draft a corrected post with /announce. '
+    'If the Leader asks you to remember something, tell them to start the message with "remember" or "note that".'
 )
 
 # ---------- Group helpers ----------
@@ -111,6 +119,10 @@ def style_rules(codes):
         'Plain text only, no markdown symbols like asterisks or hashtags. '
         'Never start a line with a dot, dash or bullet character. Start detail lines with a fitting emoji instead. '
         'Never invent times, links, venues, prices, reasons or tasks you were not given. '
+        'Tidy the Leader\'s wording instead of copying it word for word. For the venue write only the place, '
+        'for example "Telegram live call", never "Here on Telegram live call". '
+        'For a class or meeting time, "by 9pm" from the Leader means it starts at 9pm, so write 9pm without the word "by". '
+        'For deadlines keep "by". '
         'Dates are different: always work them out from the calendar you are given and write the weekday with the full date. '
         'Every post follows this order: first the structured lines, then ONE short warm line of your own '
         'speaking to the students, then the sign-off. '
@@ -161,6 +173,20 @@ SUFFIXES = {
     ),
 }
 
+CLOSERS = [
+    'See you in class!',
+    'Show up ready to learn.',
+    'Proud of you all.',
+    'Let us make it count.',
+    'Much love.',
+]
+DEFAULT_EMOJI = {'announce': '📢', 'assignment': '📝', 'cancel': '❌', 'reschedule': '🔄'}
+
+NOTE_PREFIXES = sorted([
+    'please remember', "don't forget that", 'do not forget that', 'keep in mind that',
+    'remember that', 'keep in mind', "don't forget", 'note that', 'remember', 'note:',
+], key=len, reverse=True)
+
 # ---------- Tiny web server so UptimeRobot can keep Render awake ----------
 web = Flask(__name__)
 
@@ -176,6 +202,26 @@ def run_web():
 def clean(text):
     text = text.encode('utf-8', 'ignore').decode('utf-8', 'ignore')
     return re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]', '', text)
+
+def finalize_post(mode, text, codes, plain=False):
+    """Code-side safety net: no bullet dots, an emoji heading, and the sign-off always present."""
+    text = clean(text).strip()
+    text = re.sub(r'(?m)^[ \t]*[.\u2022\u00b7\-*][ \t]+', '', text)
+    text = re.sub(r'\n{3,}', '\n\n', text).strip()
+    lines = text.split('\n')
+    if not plain and lines and lines[0].strip() and lines[0].strip()[0].isalnum():
+        lines[0] = DEFAULT_EMOJI.get(mode, '📢') + ' ' + lines[0].strip()
+    text = '\n'.join(lines)
+    signoff = f'Leader, {brand_for(codes)}'
+    if signoff not in text:
+        text = text.rstrip() + '\n\n' + random.choice(CLOSERS) + ' ' + signoff
+    return text
+
+def tidy_title(title):
+    t = clean(str(title or 'Class')).strip().strip('"\'')
+    t = re.sub(r'\s*:\s*|\s+[\u2013\u2014-]\s+', ' ', t)
+    t = ' '.join(w[:1].upper() + w[1:] for w in t.split())
+    return (t or 'Class')[:120]
 
 # ---------- Today's date and calendar, so Naya always knows ----------
 def date_context():
@@ -206,6 +252,7 @@ def ask_model(model, messages, max_tokens=700):
         timeout=60,
     )
     if res.status_code != 200:
+        print('Model error body:', model, res.text[:200])
         raise RuntimeError(f'{model} failed: {res.status_code}')
     text = res.json()['choices'][0]['message']['content'].strip()
     if not text:
@@ -219,16 +266,25 @@ def ask(messages, max_tokens=700):
         print('Main model failed, using backup:', err)
         return ask_model(BACKUP_MODEL, messages, max_tokens)
 
-# ---------- Memory in Supabase ----------
-def load_history():
+# ---------- Memory in Supabase: chat, summary, notes, post log, schedule ----------
+def load_summary_row():
+    res = supabase.table('naya_summary').select('summary,upto_id').eq('id', 1).limit(1).execute()
+    if res.data:
+        return res.data[0]
+    return {'summary': '', 'upto_id': 0}
+
+def load_history(upto_id):
     res = (
         supabase.table('naya_messages')
         .select('role,content')
+        .gt('id', upto_id)
         .order('id', desc=True)
-        .limit(HISTORY_LIMIT)
+        .limit(HISTORY_LIMIT + SUMMARY_BATCH + 10)
         .execute()
     )
     rows = list(reversed(res.data))
+    while rows and rows[0]['role'] == 'assistant':
+        rows.pop(0)
     return [{'role': r['role'], 'content': r['content']} for r in rows]
 
 def save_message(role, content):
@@ -241,24 +297,180 @@ def load_notes():
 def save_note(note):
     supabase.table('naya_notes').insert({'note': clean(note)}).execute()
 
+def log_post(kind, codes, text, pinned, classroom):
+    supabase.table('naya_posts').insert({
+        'kind': kind or 'post',
+        'groups': ','.join(codes),
+        'content': clean(text),
+        'pinned': bool(pinned),
+        'classroom': bool(classroom),
+    }).execute()
+
+def format_recent_posts(n=6):
+    res = supabase.table('naya_posts').select('kind,groups,content,created_at').order('id', desc=True).limit(n).execute()
+    lines = []
+    for r in res.data:
+        names = ', '.join(PROGRAMS[c]['name'] for c in str(r['groups']).split(',') if c in PROGRAMS)
+        when = fmt_local(parse_ts(r['created_at']))
+        body = ' '.join(str(r['content']).split())[:280]
+        lines.append(f'[{when}] {r["kind"]} to {names}: {body}')
+    return ' || '.join(lines)
+
+def format_schedule():
+    rows = upcoming_classes()
+    return '; '.join(
+        f'{PROGRAMS[row_code(r)]["name"]}: {r["title"]} on {fmt_local(parse_ts(r["starts_at"]))}'
+        for r in rows
+    )
+
 def chat_reply(user_text):
+    summary_row = load_summary_row()
     notes = load_notes()
     system = CHAT_SYSTEM + date_context()
+    if summary_row['summary']:
+        system += ' WHAT YOU REMEMBER FROM EARLIER CHATS: ' + summary_row['summary']
     if notes:
-        system += ' Facts the Leader asked you to remember: ' + ' | '.join(notes)
-    history = load_history()
+        system += ' FACTS THE LEADER ASKED YOU TO REMEMBER: ' + ' | '.join(notes)
+    try:
+        sched = format_schedule()
+    except Exception as err:
+        print('Schedule context error:', repr(err))
+        sched = ''
+    system += ' CURRENT CLASS SCHEDULE: ' + (sched or 'nothing is scheduled.')
+    try:
+        posts = format_recent_posts()
+    except Exception as err:
+        print('Posts context error:', repr(err))
+        posts = ''
+    system += ' RECENT POSTS YOU MADE, NEWEST FIRST: ' + (posts or 'none yet.')
+    history = load_history(summary_row['upto_id'])
     messages = [{'role': 'system', 'content': system}] + history + [{'role': 'user', 'content': user_text}]
     reply = ask(messages)
     save_message('user', user_text)
     save_message('assistant', reply)
     return reply
 
+def maybe_summarize():
+    """Folds older chat into a running summary so nothing important is lost and the prompt stays small."""
+    cur = load_summary_row()
+    res = (
+        supabase.table('naya_messages')
+        .select('id,role,content')
+        .gt('id', cur['upto_id'])
+        .order('id')
+        .limit(500)
+        .execute()
+    )
+    rows = res.data
+    if len(rows) <= HISTORY_LIMIT + SUMMARY_BATCH:
+        return
+    old = rows[:-HISTORY_LIMIT]
+    transcript = '\n'.join(
+        f'{"Leader" if r["role"] == "user" else "Naya"}: {str(r["content"])[:500]}' for r in old
+    )
+    system = (
+        'You keep a running memory for Naya, the assistant of Udiee, who runs the Evolve community. '
+        'Update the memory summary using the new conversation. Keep lasting facts, decisions, preferences, '
+        'plans, names and unfinished tasks. Drop small talk and anything that is no longer true. '
+        'Plain text, under 250 words. Reply with the updated summary only.'
+    )
+    user = f'CURRENT SUMMARY:\n{cur["summary"] or "(empty)"}\n\nNEW CONVERSATION:\n{transcript}'
+    new_summary = ask([
+        {'role': 'system', 'content': system},
+        {'role': 'user', 'content': user},
+    ], max_tokens=700)
+    supabase.table('naya_summary').upsert({
+        'id': 1,
+        'summary': clean(new_summary)[:6000],
+        'upto_id': old[-1]['id'],
+        'updated_at': datetime.now(timezone.utc).isoformat(),
+    }).execute()
+
+BG_TASKS = set()
+
+async def summarize_later():
+    try:
+        await asyncio.to_thread(maybe_summarize)
+    except Exception as err:
+        print('Summary error:', repr(err))
+
 def make_post(mode, history, codes):
     system = style_rules(codes) + SUFFIXES.get(mode, SUFFIXES['announce']) + date_context()
     notes = load_notes()
     if notes:
         system += ' Facts about the class: ' + ' | '.join(notes)
-    return ask([{'role': 'system', 'content': system}] + history)
+    raw = ask([{'role': 'system', 'content': system}] + history)
+    said = ' '.join(m['content'].lower() for m in history if m['role'] == 'user')
+    plain = any(p in said for p in ('no emoji', 'no emojis', 'without emoji', 'without emojis', 'plain text'))
+    return finalize_post(mode, raw, codes, plain)
+
+# ---------- Drafting session saved in Postgres, so a restart cannot wipe it ----------
+STATE_KEYS = (
+    'mode', 'thread', 'target', 'draft', 'new_start', 'old_class',
+    'pending_class', 'pending_targets', 'group_target', 'pending_cmd',
+)
+
+def to_json(value):
+    if isinstance(value, datetime):
+        return {'__dt__': value.isoformat()}
+    if isinstance(value, dict):
+        return {k: to_json(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [to_json(v) for v in value]
+    return value
+
+def from_json(value):
+    if isinstance(value, dict):
+        if set(value.keys()) == {'__dt__'}:
+            return datetime.fromisoformat(value['__dt__'])
+        return {k: from_json(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [from_json(v) for v in value]
+    return value
+
+def save_state_sync(data):
+    supabase.table('naya_state').upsert({
+        'key': 'owner_session',
+        'value': data,
+        'updated_at': datetime.now(timezone.utc).isoformat(),
+    }).execute()
+
+def load_state_sync():
+    res = supabase.table('naya_state').select('value').eq('key', 'owner_session').limit(1).execute()
+    return res.data[0]['value'] if res.data else {}
+
+def delete_state_sync():
+    supabase.table('naya_state').delete().eq('key', 'owner_session').execute()
+
+async def persist(context):
+    data = {k: to_json(context.user_data[k]) for k in STATE_KEYS if k in context.user_data}
+    try:
+        await asyncio.to_thread(save_state_sync, data)
+    except Exception as err:
+        print('State save error:', repr(err))
+
+async def reset(context):
+    context.user_data.clear()
+    try:
+        await asyncio.to_thread(delete_state_sync)
+    except Exception as err:
+        print('State clear error:', repr(err))
+
+async def restore(context):
+    """After a restart, reload the unfinished draft from Postgres. Runs once per start."""
+    if context.application.bot_data.get('restored'):
+        return
+    context.application.bot_data['restored'] = True
+    if context.user_data:
+        return
+    try:
+        data = await asyncio.to_thread(load_state_sync)
+    except Exception as err:
+        print('State load error:', repr(err))
+        return
+    for k, v in (data or {}).items():
+        if k in STATE_KEYS:
+            context.user_data[k] = from_json(v)
 
 # ---------- Class schedule ----------
 def parse_start(value):
@@ -276,9 +488,10 @@ def extract_class(post_text, leader_words=''):
         'You read a class announcement and the Leader\'s own words, and find when the class starts. '
         f'Right now it is {now.strftime("%A %Y-%m-%d %H:%M")} in Lagos, Nigeria (Africa/Lagos). '
         'Reply with ONLY a JSON object and nothing else, with keys: '
-        '"title" (short text), "starts_at" (Lagos local time as YYYY-MM-DDTHH:MM on a 24 hour clock), '
-        '"venue" (text or null). '
-        'Resolve day names like Thursday or words like tomorrow to the NEXT matching date counted from now. '
+        '"title" (a short clean title in Title Case such as "First Class Orientation", no colons or dashes), '
+        '"starts_at" (Lagos local time as YYYY-MM-DDTHH:MM on a 24 hour clock), '
+        '"venue" (just the place, for example "Telegram live call", or null). '
+        'The announcement always gives a weekday with a day number and month, so use those for the exact date. '
         '10pm means 22:00. '
         'Only if there is truly no day or no time anywhere, reply with exactly: NONE'
     )
@@ -293,25 +506,47 @@ def extract_class(post_text, leader_words=''):
         return None
     data = json.loads(match.group(0))
     return {
-        'title': clean(str(data.get('title') or 'Class'))[:120],
+        'title': tidy_title(data.get('title')),
         'starts_at': parse_start(data['starts_at']),
-        'venue': clean(str(data['venue'])) if data.get('venue') else None,
+        'venue': clean(str(data['venue']))[:120] if data.get('venue') else None,
     }
 
 def extract_new_time(text):
     now = datetime.now(LAGOS)
     system = (
         f'Right now it is {now.strftime("%A %Y-%m-%d %H:%M")} in Lagos, Nigeria (Africa/Lagos). '
-        'Find the new class start time in the message. Reply with ONLY a JSON object: '
+        + date_context() +
+        ' Find the new class start time in the message. Reply with ONLY a JSON object: '
         '{"starts_at": "YYYY-MM-DDTHH:MM"} in Lagos local time on a 24 hour clock. '
-        'Resolve day names to the NEXT matching date counted from now. 9pm means 21:00. '
+        'Use the calendar to resolve day names and words like tomorrow. 9pm means 21:00. '
         'If there is no clear day and time, reply with exactly: NONE'
     )
     raw = ask([
         {'role': 'system', 'content': system},
         {'role': 'user', 'content': text},
-    ], max_tokens=100)
+    ], max_tokens=200)
     print('New time raw reply:', raw[:200])
+    match = re.search(r'\{.*\}', raw, re.S)
+    if not match:
+        return None
+    return parse_start(json.loads(match.group(0))['starts_at'])
+
+def extract_notice_time(notice):
+    """Reads the NEW date and time out of the final rescheduled notice, so the schedule matches what students read."""
+    now = datetime.now(LAGOS)
+    system = (
+        f'Right now it is {now.strftime("%A %Y-%m-%d %H:%M")} in Lagos, Nigeria (Africa/Lagos). '
+        'This is a class rescheduled notice. It shows an old date and time and a new date and time. '
+        'Find the NEW date and time, the one marked "now" or "new", not the old one. '
+        'The notice gives a weekday with a day number and month, so use those for the exact date. '
+        'Reply with ONLY a JSON object: {"starts_at": "YYYY-MM-DDTHH:MM"} in Lagos local time on a 24 hour clock. '
+        'If you cannot find a new date and time, reply with exactly: NONE'
+    )
+    raw = ask([
+        {'role': 'system', 'content': system},
+        {'role': 'user', 'content': notice},
+    ], max_tokens=200)
+    print('Notice time raw reply:', raw[:200])
     match = re.search(r'\{.*\}', raw, re.S)
     if not match:
         return None
@@ -418,6 +653,12 @@ def group_picker():
     return InlineKeyboardMarkup(rows)
 
 def draft_buttons(mode):
+    if mode == 'reschedule':
+        return InlineKeyboardMarkup([
+            [InlineKeyboardButton('Post, pin and set reminders', callback_data='postreschedule')],
+            [InlineKeyboardButton('Reschedule quietly, no notice', callback_data='quietresched')],
+            [InlineKeyboardButton('Cancel', callback_data='cancel')],
+        ])
     rows = [[
         InlineKeyboardButton('Post to group', callback_data='post'),
         InlineKeyboardButton('Post and pin', callback_data='postpin'),
@@ -431,9 +672,7 @@ def draft_buttons(mode):
         ])
     if mode == 'announce':
         rows.append([InlineKeyboardButton('Group, Classroom and reminders', callback_data='postbothremind')])
-    if mode == 'reschedule':
-        rows.append([InlineKeyboardButton('Post, pin and set reminders', callback_data='postreschedule')])
-    if mode in ('cancel', 'reschedule'):
+    if mode == 'cancel':
         rows.append([InlineKeyboardButton("Don't notify group", callback_data='skipnotice')])
     else:
         rows.append([InlineKeyboardButton('Cancel', callback_data='cancel')])
@@ -550,7 +789,7 @@ async def offer_retry(query, token):
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_owner(update) or not in_private(update):
         return
-    context.user_data.clear()
+    await reset(context)
     await update.message.reply_text(
         'Hey Leader, Naya reporting for duty. We can just chat, or use the menu: '
         '/announce for announcements, /assignment for assignments, '
@@ -561,28 +800,31 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def announce(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_owner(update) or not in_private(update):
         return
-    context.user_data.clear()
+    await reset(context)
     context.user_data['pending_cmd'] = 'announce'
+    await persist(context)
     await update.message.reply_text('Which group is this announcement going to, Leader?', reply_markup=group_picker())
 
 async def assignment(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_owner(update) or not in_private(update):
         return
-    context.user_data.clear()
+    await reset(context)
     context.user_data['pending_cmd'] = 'assignment'
+    await persist(context)
     await update.message.reply_text('Which group is this assignment going to, Leader?', reply_markup=group_picker())
 
 async def group_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_owner(update) or not in_private(update):
         return
-    context.user_data.clear()
+    await reset(context)
     context.user_data['pending_cmd'] = 'group'
+    await persist(context)
     await update.message.reply_text('Which group do you want to lock or open, Leader?', reply_markup=group_picker())
 
 async def exit_mode(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_owner(update) or not in_private(update):
         return
-    context.user_data.clear()
+    await reset(context)
     await update.message.reply_text('All good, we are back to normal chat. What is next?')
 
 async def classes_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -616,6 +858,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = clean((update.message.text or '').strip())
     if not text:
         return
+    await restore(context)
     mode = context.user_data.get('mode')
 
     if context.user_data.get('pending_cmd') and not mode:
@@ -642,7 +885,8 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         details = (
             f'Class rescheduled. Title: {row["title"]}. '
             f'Old date and time: {fmt_local(old_start)} Lagos time. '
-            f'New date and time: {fmt_local(new_start)} Lagos time.'
+            f'New date and time: {fmt_local(new_start)} Lagos time. '
+            f'Reason and extra words from the Leader: {text}'
         )
         if row.get('venue'):
             details += f' Venue: {row["venue"]}.'
@@ -659,6 +903,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         context.user_data['thread'].append({'role': 'assistant', 'content': post})
         context.user_data['draft'] = post
+        await persist(context)
         await update.message.reply_text(with_prompt(post, codes), reply_markup=draft_buttons('reschedule'))
         return
 
@@ -679,19 +924,24 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         thread.append({'role': 'assistant', 'content': post})
         context.user_data['draft'] = post
+        await persist(context)
         await update.message.reply_text(with_prompt(post, codes), reply_markup=draft_buttons(mode))
         return
 
-    if text.lower().startswith('remember'):
-        note = text[8:].lstrip(' :,-')
-        if note:
-            try:
-                await asyncio.to_thread(save_note, note)
-                await update.message.reply_text('Got it, I have saved that and I will remember it.')
-            except Exception as err:
-                print('Note error:', err)
-                await update.message.reply_text('I could not save that just now. Please try again.')
-            return
+    low = text.lower()
+    if not text.rstrip().endswith('?'):
+        for prefix in NOTE_PREFIXES:
+            if low.startswith(prefix):
+                note = text[len(prefix):].lstrip(' :,-').strip()
+                if note:
+                    try:
+                        await asyncio.to_thread(save_note, note)
+                        await update.message.reply_text('Got it, I have saved that and I will remember it.')
+                    except Exception as err:
+                        print('Note error:', err)
+                        await update.message.reply_text('I could not save that just now. Please try again.')
+                    return
+                break
 
     try:
         reply = await asyncio.to_thread(chat_reply, text)
@@ -700,6 +950,9 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text('Both of my models failed just now. Please try again in a minute.')
         return
     await update.message.reply_text(reply)
+    task = asyncio.create_task(summarize_later())
+    BG_TASKS.add(task)
+    task.add_done_callback(BG_TASKS.discard)
 
 # ---------- Buttons ----------
 async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -711,6 +964,7 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     data = query.data
 
     try:
+        await restore(context)
         await handle_button_inner(query, context, data)
     except Exception as err:
         print('Button error:', repr(err))
@@ -740,6 +994,7 @@ async def handle_button_inner(query, context, data):
         await query.edit_message_reply_markup(reply_markup=None)
         if cmd == 'group':
             context.user_data['group_target'] = codes
+            await persist(context)
             buttons = InlineKeyboardMarkup([[
                 InlineKeyboardButton('Lock group', callback_data='lock'),
                 InlineKeyboardButton('Open group', callback_data='open'),
@@ -751,6 +1006,7 @@ async def handle_button_inner(query, context, data):
         context.user_data['mode'] = cmd
         context.user_data['thread'] = []
         context.user_data['target'] = codes
+        await persist(context)
         if cmd == 'announce':
             await query.message.reply_text(
                 f'Announcement for {label_for(codes)}. What are we telling them, Leader? '
@@ -796,7 +1052,7 @@ async def handle_button_inner(query, context, data):
                 print('Group error:', code, repr(err))
                 lines.append(f'❌ {name}: I could not change it. Check that I am an admin there with Ban Users.')
         await query.edit_message_reply_markup(reply_markup=None)
-        context.user_data.pop('group_target', None)
+        await reset(context)
         head = 'Done, Leader. Locked, so only admins can post now:' if data == 'lock' else 'Done, Leader. Opened, so everyone can chat:'
         if not any_ok:
             head = 'That did not work, Leader:'
@@ -809,7 +1065,7 @@ async def handle_button_inner(query, context, data):
         row = await asyncio.to_thread(get_class, class_id)
         await asyncio.to_thread(cancel_class, class_id)
         await query.edit_message_reply_markup(reply_markup=None)
-        context.user_data.clear()
+        await reset(context)
         if not row:
             await query.message.reply_text('Done. The class is cancelled and its reminders are stopped.')
             return
@@ -824,6 +1080,7 @@ async def handle_button_inner(query, context, data):
         context.user_data['mode'] = 'cancel'
         context.user_data['thread'] = [{'role': 'user', 'content': details}]
         context.user_data['target'] = [code]
+        await persist(context)
         await query.message.reply_text(
             f'Done, Leader. The {PROGRAMS[code]["name"]} class is cancelled and all its reminders are stopped. '
             'Do you want me to tell the group? Send me the reason or a new date and I will draft a gentle notice. '
@@ -840,10 +1097,11 @@ async def handle_button_inner(query, context, data):
             await query.message.reply_text('I could not find that class. Try /classes again.')
             return
         code = row_code(row)
-        context.user_data.clear()
+        await reset(context)
         context.user_data['mode'] = 'reschedule_wait'
         context.user_data['old_class'] = row
         context.user_data['target'] = [code]
+        await persist(context)
         await query.message.reply_text(
             f'Sure thing, Leader. When is the new {PROGRAMS[code]["name"]} class? '
             'Tell me the day and time, like "Monday at 9pm". '
@@ -860,7 +1118,7 @@ async def handle_button_inner(query, context, data):
             return
         for code in codes:
             await asyncio.to_thread(save_class, info, code)
-        context.user_data.clear()
+        await reset(context)
         await query.edit_message_reply_markup(reply_markup=None)
         await query.message.reply_text(
             f'All set, Leader. I saved {info["title"]} for {fmt_local(info["starts_at"])} Lagos time '
@@ -869,15 +1127,15 @@ async def handle_button_inner(query, context, data):
         return
 
     if data == 'skipclass':
-        context.user_data.clear()
+        await reset(context)
         await query.edit_message_reply_markup(reply_markup=None)
-        await query.message.reply_text('No problem, no reminders for that one. Anything else?')
+        await query.message.reply_text('No problem, I have not saved any reminders for that one. Anything else?')
         return
 
     if data == 'skipnotice':
-        context.user_data.clear()
+        await reset(context)
         await query.edit_message_reply_markup(reply_markup=None)
-        await query.message.reply_text('Okay, I have not told the group anything. The old class stays cancelled.')
+        await query.message.reply_text('Okay, I have not told the group anything. The class stays cancelled.')
         return
 
     # ----- Retry Classroom -----
@@ -900,20 +1158,22 @@ async def handle_button_inner(query, context, data):
 
     draft = context.user_data.get('draft')
     if data == 'cancel' or not draft:
-        context.user_data.clear()
+        await reset(context)
         await query.edit_message_reply_markup(reply_markup=None)
         await query.message.reply_text('Cancelled, nothing was posted. Back to normal chat.')
         return
 
     # ----- Posting -----
-    if data in ('post', 'postpin', 'postremind', 'postreschedule', 'postboth', 'postbothremind', 'postclass'):
+    if data in ('post', 'postpin', 'postremind', 'postreschedule', 'postboth', 'postbothremind', 'postclass', 'quietresched'):
+        mode = context.user_data.get('mode')
         codes = context.user_data.get('target')
         if not codes:
             await query.message.reply_text('I lost which group this was for, so I posted nothing. Please start again.')
             return
+        quiet = data == 'quietresched'
         pin = data in ('postpin', 'postreschedule')
         to_class = data in ('postboth', 'postbothremind', 'postclass')
-        to_group = data != 'postclass'
+        to_group = data not in ('postclass', 'quietresched')
         results = await post_to_groups(context, draft, pin, codes) if to_group else []
         ok_codes = [r['code'] for r in results if r['ok']]
         report = report_lines(results, pin) if to_group else ''
@@ -925,44 +1185,81 @@ async def handle_button_inner(query, context, data):
             class_failed = [c for c in codes if class_results.get(c) != 'ok']
             class_report = class_report_lines(class_results, codes)
             report = (report + '\n' + class_report) if report else class_report
-        if not ok_codes and not class_ok:
+        if not quiet and not ok_codes and not class_ok:
             await query.message.reply_text(
                 'I could not post that, Leader. Nothing went out:\n' + report
             )
             return
         await query.edit_message_reply_markup(reply_markup=None)
+
+        if not quiet:
+            went = set(ok_codes) | set(class_ok)
+            try:
+                await asyncio.to_thread(
+                    log_post, mode, [c for c in PROGRAMS if c in went], draft,
+                    any(r['pinned'] for r in results), bool(class_ok),
+                )
+            except Exception as err:
+                print('Post log error:', repr(err))
+
         retry_token = stash_retry(draft, class_failed) if class_failed else None
 
         if data in ('post', 'postpin', 'postboth', 'postclass'):
-            context.user_data.clear()
+            await reset(context)
             await query.message.reply_text('Done, Leader. Here is what happened:\n' + report + '\n\nAnything else?')
             await offer_retry(query, retry_token)
             return
 
-        if data == 'postreschedule':
-            new_start = context.user_data.get('new_start')
+        if data in ('postreschedule', 'quietresched'):
             old = context.user_data.get('old_class')
-            context.user_data.clear()
-            if not new_start or not old:
+            first_new = context.user_data.get('new_start')
+            notice_start = None
+            try:
+                notice_start = await asyncio.to_thread(extract_notice_time, draft)
+            except Exception as err:
+                print('Notice time error:', repr(err))
+            new_start = notice_start or first_new
+            await reset(context)
+            if not old or not new_start:
                 await query.message.reply_text(
-                    'The notice is posted, but I lost the new time, so no reminders were set.\n' + report
+                    ('Your notice is posted:\n' + report + '\n\n' if report else '') +
+                    'But I could not work out the new time, so I changed nothing in the schedule. '
+                    'Tell me the day and time and I will help.'
                 )
                 return
             await asyncio.to_thread(cancel_class, old['id'])
-            await asyncio.to_thread(save_class, {
-                'title': old['title'],
-                'starts_at': new_start,
-                'venue': old.get('venue'),
-            }, row_code(old))
-            await query.message.reply_text(
-                'Done, Leader. Here is what happened:\n' + report + '\n\n'
-                f'The old class is cancelled, and I saved the new one for {fmt_local(new_start)} Lagos time. '
-                'I will remind everyone a day before, an hour before, and when class goes live.'
-            )
+            parts = []
+            if report:
+                parts.append('Done, Leader. Here is what happened:\n' + report)
+            else:
+                parts.append('Okay, I told nobody in the groups.')
+            parts.append('The old class is cancelled and its reminders are stopped.')
+            if new_start <= datetime.now(LAGOS):
+                parts.append('But the new time has already passed, so I saved no new class.')
+                await query.message.reply_text('\n\n'.join(parts))
+                return
+            if notice_start and first_new and abs((notice_start - first_new).total_seconds()) > 60:
+                parts.append(
+                    f'Note: I first understood {fmt_local(first_new)}, but the notice says '
+                    f'{fmt_local(notice_start)}, so I am using the notice.'
+                )
+            info = {'title': old['title'], 'starts_at': new_start, 'venue': old.get('venue')}
+            context.user_data['pending_class'] = info
+            context.user_data['pending_targets'] = [row_code(old)]
+            await persist(context)
+            summary = f'📚 {info["title"]}\n📅 {fmt_local(info["starts_at"])} (Lagos time)'
+            if info['venue']:
+                summary += f'\n📍 {info["venue"]}'
+            parts.append('Should I save the new time and set reminders?\n\n' + summary)
+            buttons = InlineKeyboardMarkup([[
+                InlineKeyboardButton('Yes, save it', callback_data='saveclass'),
+                InlineKeyboardButton('No', callback_data='skipclass'),
+            ]])
+            await query.message.reply_text('\n\n'.join(parts), reply_markup=buttons)
             return
 
         if not ok_codes:
-            context.user_data.clear()
+            await reset(context)
             await query.message.reply_text(
                 'Posted on Classroom, Leader:\n' + report + '\n\n'
                 'Nothing went to Telegram, so I set no reminders.'
@@ -970,7 +1267,7 @@ async def handle_button_inner(query, context, data):
             await offer_retry(query, retry_token)
             return
 
-        # postremind: read the class time out of the announcement
+        # postremind / postbothremind: read the class time out of the announcement
         thread = context.user_data.get('thread') or []
         leader_words = '\n'.join(m['content'] for m in thread if m['role'] == 'user')
         try:
@@ -978,7 +1275,7 @@ async def handle_button_inner(query, context, data):
         except Exception as err:
             print('Extract error:', repr(err))
             info = None
-        context.user_data.clear()
+        await reset(context)
         if not info:
             await query.message.reply_text(
                 'Your announcement is posted:\n' + report + '\n\n'
@@ -996,6 +1293,7 @@ async def handle_button_inner(query, context, data):
             return
         context.user_data['pending_class'] = info
         context.user_data['pending_targets'] = ok_codes
+        await persist(context)
         buttons = InlineKeyboardMarkup([[
             InlineKeyboardButton('Yes, save it', callback_data='saveclass'),
             InlineKeyboardButton('No', callback_data='skipclass'),
