@@ -3,6 +3,7 @@ import re
 import json
 import asyncio
 import threading
+import uuid
 import requests
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
@@ -22,6 +23,9 @@ OWNER_ID = int(os.environ['OWNER_ID'])
 OPENROUTER_KEY = os.environ['OPENROUTER_KEY']
 SUPABASE_URL = os.environ['SUPABASE_URL']
 SUPABASE_KEY = os.environ['SUPABASE_KEY']
+# Alpha posts to Google Classroom. Both are set in Render. Without them, Telegram posting still works.
+ALPHA_URL = os.environ.get('ALPHA_URL', '')
+ALPHA_SECRET = os.environ.get('ALPHA_SECRET', '')
 
 MAIN_MODEL = 'anthropic/claude-haiku-5.5'
 BACKUP_MODEL = 'google/gemini-2.5-flash-lite'
@@ -420,6 +424,13 @@ def draft_buttons(mode):
     ]]
     if mode == 'announce':
         rows.append([InlineKeyboardButton('Post and set reminders', callback_data='postremind')])
+    if mode in ('announce', 'assignment'):
+        rows.append([
+            InlineKeyboardButton('Group and Classroom', callback_data='postboth'),
+            InlineKeyboardButton('Classroom only', callback_data='postclass'),
+        ])
+    if mode == 'announce':
+        rows.append([InlineKeyboardButton('Group, Classroom and reminders', callback_data='postbothremind')])
     if mode == 'reschedule':
         rows.append([InlineKeyboardButton('Post, pin and set reminders', callback_data='postreschedule')])
     if mode in ('cancel', 'reschedule'):
@@ -469,6 +480,71 @@ def report_lines(results, pin):
         else:
             lines.append(f'✅ {name}: posted')
     return '\n'.join(lines)
+
+# ---------- Classroom, through Alpha ----------
+RETRY_STORE = {}
+
+def post_to_classroom(text, codes):
+    """Sends the post to Alpha, who posts it on Google Classroom.
+    Returns a dict like {'FX': 'ok', 'AU': 'error: ...'}."""
+    if not ALPHA_URL or not ALPHA_SECRET:
+        raise RuntimeError('Alpha is not set up yet. ALPHA_URL and ALPHA_SECRET are missing on Render.')
+    res = requests.post(
+        ALPHA_URL,
+        json={'secret': ALPHA_SECRET, 'programs': list(codes), 'text': text},
+        timeout=90,
+    )
+    try:
+        data = res.json()
+    except Exception:
+        raise RuntimeError(f'Alpha gave an unreadable answer (status {res.status_code}).')
+    if not isinstance(data, dict):
+        raise RuntimeError('Alpha gave an unreadable answer.')
+    if data.get('error') and not data.get('results'):
+        raise RuntimeError('Alpha said: ' + str(data['error'])[:100])
+    return data.get('results') or {}
+
+async def classroom_post(text, codes):
+    """Never raises. Returns {code: 'ok' or a short problem text} for every code."""
+    try:
+        raw = await asyncio.to_thread(post_to_classroom, text, codes)
+    except RuntimeError as err:
+        print('Classroom error:', repr(err))
+        return {c: str(err)[:140] for c in codes}
+    except Exception as err:
+        print('Classroom error:', repr(err))
+        return {c: f'I could not reach Alpha ({type(err).__name__}).' for c in codes}
+    return {c: raw.get(c, 'no answer from Alpha for this group') for c in codes}
+
+def class_report_lines(results, codes):
+    lines = []
+    for c in codes:
+        name = PROGRAMS[c]['name']
+        value = results.get(c)
+        if value == 'ok':
+            lines.append(f'📚 Classroom, {name}: posted')
+        else:
+            lines.append(f'❌ Classroom, {name}: {str(value or "no answer from Alpha")[:140]}')
+    return '\n'.join(lines)
+
+def stash_retry(text, codes):
+    token = uuid.uuid4().hex[:8]
+    RETRY_STORE[token] = {'text': text, 'codes': list(codes)}
+    while len(RETRY_STORE) > 20:
+        RETRY_STORE.pop(next(iter(RETRY_STORE)))
+    return token
+
+async def offer_retry(query, token):
+    if not token:
+        return
+    buttons = InlineKeyboardMarkup([[
+        InlineKeyboardButton('Retry Classroom', callback_data='retry:' + token),
+    ]])
+    await query.message.reply_text(
+        'Classroom did not take the post for some groups. '
+        'Check Classroom first, and tap retry only if it is not there.',
+        reply_markup=buttons,
+    )
 
 # ---------- Commands ----------
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -804,6 +880,24 @@ async def handle_button_inner(query, context, data):
         await query.message.reply_text('Okay, I have not told the group anything. The old class stays cancelled.')
         return
 
+    # ----- Retry Classroom -----
+    if data.startswith('retry:'):
+        item = RETRY_STORE.pop(data[6:], None)
+        await query.edit_message_reply_markup(reply_markup=None)
+        if not item:
+            await query.message.reply_text(
+                'That retry has expired, Leader. Please post to Classroom again from a fresh draft.'
+            )
+            return
+        class_results = await classroom_post(item['text'], item['codes'])
+        failed = [c for c in item['codes'] if class_results.get(c) != 'ok']
+        await query.message.reply_text(
+            'Here is what happened on Classroom:\n' + class_report_lines(class_results, item['codes'])
+        )
+        if failed:
+            await offer_retry(query, stash_retry(item['text'], failed))
+        return
+
     draft = context.user_data.get('draft')
     if data == 'cancel' or not draft:
         context.user_data.clear()
@@ -812,25 +906,37 @@ async def handle_button_inner(query, context, data):
         return
 
     # ----- Posting -----
-    if data in ('post', 'postpin', 'postremind', 'postreschedule'):
+    if data in ('post', 'postpin', 'postremind', 'postreschedule', 'postboth', 'postbothremind', 'postclass'):
         codes = context.user_data.get('target')
         if not codes:
             await query.message.reply_text('I lost which group this was for, so I posted nothing. Please start again.')
             return
         pin = data in ('postpin', 'postreschedule')
-        results = await post_to_groups(context, draft, pin, codes)
+        to_class = data in ('postboth', 'postbothremind', 'postclass')
+        to_group = data != 'postclass'
+        results = await post_to_groups(context, draft, pin, codes) if to_group else []
         ok_codes = [r['code'] for r in results if r['ok']]
-        report = report_lines(results, pin)
-        if not ok_codes:
+        report = report_lines(results, pin) if to_group else ''
+        class_ok = []
+        class_failed = []
+        if to_class:
+            class_results = await classroom_post(draft, codes)
+            class_ok = [c for c in codes if class_results.get(c) == 'ok']
+            class_failed = [c for c in codes if class_results.get(c) != 'ok']
+            class_report = class_report_lines(class_results, codes)
+            report = (report + '\n' + class_report) if report else class_report
+        if not ok_codes and not class_ok:
             await query.message.reply_text(
                 'I could not post that, Leader. Nothing went out:\n' + report
             )
             return
         await query.edit_message_reply_markup(reply_markup=None)
+        retry_token = stash_retry(draft, class_failed) if class_failed else None
 
-        if data in ('post', 'postpin'):
+        if data in ('post', 'postpin', 'postboth', 'postclass'):
             context.user_data.clear()
             await query.message.reply_text('Done, Leader. Here is what happened:\n' + report + '\n\nAnything else?')
+            await offer_retry(query, retry_token)
             return
 
         if data == 'postreschedule':
@@ -855,6 +961,15 @@ async def handle_button_inner(query, context, data):
             )
             return
 
+        if not ok_codes:
+            context.user_data.clear()
+            await query.message.reply_text(
+                'Posted on Classroom, Leader:\n' + report + '\n\n'
+                'Nothing went to Telegram, so I set no reminders.'
+            )
+            await offer_retry(query, retry_token)
+            return
+
         # postremind: read the class time out of the announcement
         thread = context.user_data.get('thread') or []
         leader_words = '\n'.join(m['content'] for m in thread if m['role'] == 'user')
@@ -870,12 +985,14 @@ async def handle_button_inner(query, context, data):
                 'But I could not work out the day and time, so I set no reminders. '
                 'Tell me the day and time again and I will help.'
             )
+            await offer_retry(query, retry_token)
             return
         if info['starts_at'] <= datetime.now(LAGOS):
             await query.message.reply_text(
                 'Your announcement is posted:\n' + report + '\n\n'
                 'That time has already passed, so I set no reminders.'
             )
+            await offer_retry(query, retry_token)
             return
         context.user_data['pending_class'] = info
         context.user_data['pending_targets'] = ok_codes
@@ -891,6 +1008,7 @@ async def handle_button_inner(query, context, data):
             f'Should I remind {label_for(ok_codes)} about this class?\n\n' + summary,
             reply_markup=buttons,
         )
+        await offer_retry(query, retry_token)
 
 async def after_start(app):
     await app.bot.set_my_commands([
