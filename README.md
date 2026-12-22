@@ -43,7 +43,7 @@ Supabase tables used: `naya_messages`, `naya_summary`, `naya_notes`, `naya_posts
 
 ```
 pip install -r requirements.txt
-python bot.py
+python main.py
 ```
 
 To adapt Naya for your own community, edit the `PROGRAMS` block at the top of the file with your own groups and brand names.
